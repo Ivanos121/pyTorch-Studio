@@ -33,6 +33,7 @@
 #include "thermalmonitorbuilder.h"
 #include "speedpanel.h"
 #include "all_spisok_progects_panel.h"
+#include "run_modes.h"
 
 #include <QFileSystemModel>
 #include <QInputDialog>
@@ -492,22 +493,22 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // Внутри конструктора Neuro_programm:
     this->setAttribute(Qt::WA_TranslucentBackground, false);
 
-    connect(ui->centralStackedWidget, &QStackedWidget::currentChanged, this, [this](int index) {
+    connect(ui->centralStackedWidget, &QStackedWidget::currentChanged, this, [this] (int index) {
         Q_UNUSED(index);
+        // QScreen *primaryScreen = QGuiApplication::primaryScreen();
+        // if (primaryScreen) {
+        //     QRect availableRect = primaryScreen->availableGeometry();
+        //     // Убираем жесткий setFixedHeight! Вместо этого ограничиваем максимальную высоту:
+        //     this->setMaximumHeight(availableRect.height());
+        //     this->setMaximumWidth(availableRect.width());
 
-        // =========================================================================
-        // УЛЬТИМАТИВНЫЙ ФИКС ВЫСОТЫ ПРИ СМЕНЕ ЛЮБОЙ СТРАНИЦЫ СТЭКА
-        // =========================================================================
-        QScreen *primaryScreen = QGuiApplication::primaryScreen();
-        if (primaryScreen) {
-            // Запрашиваем у KDE Plasma чистую рабочую зону БЕЗ панели задач
-            QRect availableRect = primaryScreen->availableGeometry();
-
-            // Насильно фиксируем геометрию главного окна в безопасных границах.
-            // Это мгновенно вернет статусбар на экран, если страница попыталась его вытолкнуть!
-            this->setGeometry(availableRect);
-            this->setFixedHeight(availableRect.height());
-        }
+        //     // Корректируем координаты только если окно действительно вылезло за экран
+        //     if (this->height() > availableRect.height() ||
+        //         this->y() < availableRect.y() ||
+        //         this->geometry().bottom() > availableRect.bottom()) {
+        //         this->setGeometry(availableRect);
+        //     }
+        // }
         // =========================================================================
 
         int placeholderIndex = this->property("placeholderIndex").toInt();
@@ -952,6 +953,104 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     sidebarLayout->addStretch(1);
 
+    // =========================================================================
+    // НАСТРОЙКА КНОПКИ ВЫБОРА РЕЖИМА ("Обучение") И ЕЁ МЕНЮ
+    // =========================================================================
+    QToolButton *btnTrain = leftSideBarContainer ? leftSideBarContainer->findChild<QToolButton*>("Обучение") : nullptr;
+        QToolButton *btnDebug = leftSideBarContainer ? leftSideBarContainer->findChild<QToolButton*>("Дебаг") : nullptr;
+
+        if (btnTrain && btnDebug) {
+            // Отключаем тумблер у кнопки выбора режима
+            if (actStartTrain) {
+                actStartTrain->setCheckable(false);
+                actStartTrain->setChecked(false);
+            }
+            btnTrain->setCheckable(false);
+            btnTrain->setChecked(false);
+
+            // Создаем выпадающее контекстное меню
+            QMenu *modeMenu = new QMenu(btnTrain);
+            modeMenu->setStyleSheet(
+                "QMenu { background-color: #ffffff; color: #1e1e1e; border: 1px solid #cbd5e1; font-family: monospace; }"
+                "QMenu::item { padding: 6px 24px 6px 16px; background: transparent; }"
+                "QMenu::item:selected { background-color: #e2e8f0; color: #000000; font-weight: bold; }"
+            );
+
+            // Объявление пунктов меню
+            QAction *actChooseTrain = modeMenu->addAction(QIcon(":/Data/system_icons/media-playback-start_2.svg"), "Обучение");
+            QAction *actChooseRun   = modeMenu->addAction(QIcon(":/Data/system_icons/media-playback-start.svg"), "Выполнение");
+            QAction *actChooseDebug = modeMenu->addAction(QIcon(":/Data/system_icons/media-playback-start_3.svg"), "Дебаг");
+
+            btnTrain->setMenu(modeMenu);
+            btnTrain->setPopupMode(QToolButton::InstantPopup);
+
+            // Путь к файлу конфигурации
+            const QString pystudioConfPath = QDir::homePath() + "/.config/PyTorchStudio/pystudio.conf";
+
+            // Читаем сохраненный режим при старте
+            {
+                QSettings settings(pystudioConfPath, QSettings::IniFormat);
+                QString activeMode = settings.value(StudioRunMode::Key, StudioRunMode::Train).toString();
+                this->updateLaunchButtonVisual(activeMode);
+            }
+
+            // Подключаем слоты сохранения и обновления подписи кнопки "Дебаг"
+            connect(actChooseTrain, &QAction::triggered, this, [this, pystudioConfPath]() {
+                QSettings settings(pystudioConfPath, QSettings::IniFormat);
+                settings.setValue(StudioRunMode::Key, StudioRunMode::Train);
+                settings.sync();
+                this->updateLaunchButtonVisual(StudioRunMode::Train);
+            });
+
+            connect(actChooseRun, &QAction::triggered, this, [this, pystudioConfPath]() {
+                QSettings settings(pystudioConfPath, QSettings::IniFormat);
+                settings.setValue(StudioRunMode::Key, StudioRunMode::Execute);
+                settings.sync();
+                this->updateLaunchButtonVisual(StudioRunMode::Execute);
+            });
+
+            connect(actChooseDebug, &QAction::triggered, this, [this, pystudioConfPath]() {
+                QSettings settings(pystudioConfPath, QSettings::IniFormat);
+                settings.setValue(StudioRunMode::Key, StudioRunMode::Debug);
+                settings.sync();
+                this->updateLaunchButtonVisual(StudioRunMode::Debug);
+            });
+        }
+
+    // -------------------------------------------------------------------------
+    // ПУТЬ К КОНФИГУРАЦИОННОМУ ФАЙЛУ PYSTUDIO
+    // -------------------------------------------------------------------------
+    // const QString pystudioConfPath = QDir::homePath() + "/.config/PyTorchStudio/pystudio.conf";
+
+    // // ЧТЕНИЕ ПРИ СТАРТЕ СТУДИИ:
+    // {
+    //     QSettings settings(pystudioConfPath, QSettings::IniFormat);
+    //     QString activeMode = settings.value(StudioRunMode::Key, StudioRunMode::Train).toString();
+    //     this->updateLaunchButtonVisual(activeMode);
+    // }
+
+    // ЗАПИСЬ ПРИ ВЫБОРЕ ПУНКТА МЕНЮ:
+    // connect(actChooseTrain, &QAction::triggered, this, [this, pystudioConfPath]() {
+    //     QSettings settings(pystudioConfPath, QSettings::IniFormat);
+    //     settings.setValue(StudioRunMode::Key, StudioRunMode::Train);
+    //     settings.sync();
+    //     this->updateLaunchButtonVisual(StudioRunMode::Train);
+    // });
+
+    // connect(actChooseRun, &QAction::triggered, this, [this, pystudioConfPath]() {
+    //     QSettings settings(pystudioConfPath, QSettings::IniFormat);
+    //     settings.setValue(StudioRunMode::Key, StudioRunMode::Execute);
+    //     settings.sync();
+    //     this->updateLaunchButtonVisual(StudioRunMode::Execute);
+    // });
+
+    // connect(actChooseDebug, &QAction::triggered, this, [this, pystudioConfPath]() {
+    //     QSettings settings(pystudioConfPath, QSettings::IniFormat);
+    //     settings.setValue(StudioRunMode::Key, StudioRunMode::Debug);
+    //     settings.sync();
+    //     this->updateLaunchButtonVisual(StudioRunMode::Debug);
+    // });
+
     //=========================================================================
     // ИСПРАВЛЕННАЯ НАСТРОЙКА СВОДНОЙ ТАБЛИЦЫ СЕССИЙ MLOps (actPip)
     //=========================================================================
@@ -1302,361 +1401,320 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             // ТРЕБОВАНИЕ 1: ЛОГИКА АВТОБЛОКИРОВКИ (Активна строго для текстовых скриптов)
             // ---------------------------------------------------------------------
 
-            auto updateSplitButtonActivity = [this]() {
-                if (!ui->fileComboBox || !this->btnSplitScreen) return;
+            // auto updateSplitButtonActivity = [this]() {
+            //     if (!ui->fileComboBox || !this->btnSplitScreen) return;
 
-                // Считываем текущий текст и очищаем его от случайных пробелов по краям
-                QString currentText = ui->fileComboBox->currentText().trimmed();
+            //     // 1. Проверяем наличие открытых файлов в центральном стеке
+            //     int openedFileCount = 0;
+            //     int placeholderIndex = this->property("placeholderIndex").toInt();
+            //     if (ui->centralStackedWidget) {
+            //         for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
+            //             // Исключаем сервисные экраны (0, 1) и заглушку шорткатов
+            //             if (i != 0 && i != 1 && i != placeholderIndex) {
+            //                 QWidget *w = ui->centralStackedWidget->widget(i);
+            //                 if (w && !w->objectName().isEmpty()) {
+            //                     openedFileCount++;
+            //                 }
+            //             }
+            //         }
+            //     }
 
-                // Если комбобокс пуст — кнопка гарантированно гаснет
-                if (currentText.isEmpty()) {
-                    this->btnSplitScreen->setEnabled(false);
-                    return;
-                }
+            //     // 2. Получаем имя активного файла и убираем возможные пробелы и звёздочку модификации '*'
+            //     QString currentText = ui->fileComboBox->currentText().trimmed();
+            //     if (currentText.endsWith(QLatin1Char('*'))) {
+            //         currentText.chop(1);
+            //         currentText = currentText.trimmed();
+            //     }
 
-                // РЕГУЛЯРНОЕ ВЫРАЖЕНИЕ: Ищет расширения .py, .json, .yaml, .yml, .md, .txt
-                // в любом месте строки, полностью игнорируя регистр букв и префиксы папок
-                static QRegularExpression textFileRegex(
-                            QStringLiteral("\\.(py|json|yaml|yml|md|txt)(\\s|\\)|$|\\?)"),
-                            QRegularExpression::CaseInsensitiveOption
-                            );
+            //     if (currentText.isEmpty() || currentText == QStringLiteral("<нет документа>")) {
+            //         this->btnSplitScreen->setEnabled(false);
+            //         return;
+            //     }
 
-                QRegularExpressionMatch match = textFileRegex.match(currentText);
-                bool isTextFile = match.hasMatch();
+            //     // 3. Регулярка для текстовых скриптов (теперь поддерживает точку и звёздочку на конце)
+            //     static QRegularExpression textFileRegex(
+            //         QStringLiteral("\\.(py|json|yaml|yml|md|txt)(\\*|\\s|\\)|$|\\?)"),
+            //         QRegularExpression::CaseInsensitiveOption
+            //     );
 
-                qDebug() << "🔍 [MLOps ВАЛИДАТОР КНОПКИ]: Анализ файла:" << currentText << "-> Результат проверки:" << isTextFile;
+            //     bool isTextFile = textFileRegex.match(currentText).hasMatch();
 
-                // Аппаратно зажигаем или тушим кнопку на панели ПАК
-                this->btnSplitScreen->setEnabled(isTextFile);
+            //     // 4. Кнопка активна ТОЛЬКО если это текстовый файл И открыто не менее двух файлов
+            //     bool canSplit = isTextFile && (openedFileCount >= 2);
 
-                // Если файл не текстовый (например, график), а правая панель открыта — принудительно схлопываем её
-                if (!isTextFile && this->btnSplitScreen->isChecked()) {
-                    this->btnSplitScreen->setChecked(false);
-                    ui->widgetRightCharts->setVisible(false);
-                    if (ui->mainHorizontalSplitter) {
-                        ui->mainHorizontalSplitter->setSizes(QList<int>({this->width(), 0}));
-                        ui->mainHorizontalSplitter->setCollapsible(0, false);
-                    }
-                }
-            };
+            //     this->btnSplitScreen->setEnabled(canSplit);
 
-            // А. Подключаем триггер проверки к смене файлов в левом комбобоксе
-            connect(ui->fileComboBox, &QComboBox::currentIndexChanged, this, updateSplitButtonActivity);
+            //     // Если условия сплита нарушены (например, закрыли второй файл), а сплит открыт — схлопываем
+            //     if (!canSplit && this->btnSplitScreen->isChecked()) {
+            //         this->btnSplitScreen->setChecked(false);
+            //         this->btnSplitScreen->clicked(false);
+            //     }
+            // };
 
-            // Б. КРИТИЧЕСКИЙ UX-ШАГ: Подключаем валидатор к сигналу изменения самого редактируемого текста,
-            // на случай если Студия обновляет комбобокс программно через setText() илиsetItemText()
-            connect(ui->fileComboBox, &QComboBox::currentTextChanged, this, updateSplitButtonActivity);
+            // // А. Подключаем триггер проверки к смене файлов в левом комбобоксе
+            // connect(ui->fileComboBox, &QComboBox::currentIndexChanged, this, updateSplitButtonActivity);
 
-            // В. СИЛОВОЙ СТАРТ: Принудительно вызываем проверку прямо сейчас в коде конструктора,
-            // чтобы кнопка мгновенно стала активной, если проект загрузился со скриптом по умолчанию!
-            updateSplitButtonActivity();
-
-            // ---------------------------------------------------------------------
-            // СВЕЖИЙ, СТАБИЛИЗИРОВАННЫЙ КОННЕКТ КНОПКИ СПЛИТТЕРА ПАК
-            // ---------------------------------------------------------------------
-            // ---------------------------------------------------------------------
-            // ЧАСТЬ 1: БЕЗОПАСНЫЙ СЛОТ КНОПКИ И ПОИСК КОМБОБОКСОВ В UI
-            // ---------------------------------------------------------------------
-            // =========================================================================
-            // ЧАСТЬ 1: ИНИЦИАЛИЗАЦИЯ И ДИНАМИЧЕСКОЕ ДООСНАЩЕНИЕ ПРАВОЙ ПАНЕЛИ
-            // =========================================================================
-            // =========================================================================
-            // ЧАСТЬ 1: СЛОТ КНОПКИ СПЛИТТЕРА И ИНИЦИАЛИЗАЦИЯ ЧИСТОГО МАКЕТА ПАК
-            // =========================================================================
             connect(this->btnSplitScreen, &QToolButton::clicked, this, [this](bool checked) {
-                if (!ui->mainHorizontalSplitter || !ui->widgetRightCharts) return;
-                QComboBox *origFileCombo = ui->fileComboBox;
+                if (!ui->mainHorizontalSplitter || !ui->widgetRightCharts || !ui->widget_3) return;
 
-                QToolButton *origCloseBtn = this->findChild<QToolButton*>(QStringLiteral("btnCloseFile"));
-                if (!origFileCombo) {
-                    qWarning() << " [UI СБОЙ]: Оригинальный fileComboBox не найден!";
-                    return;
-                }
+                QHBoxLayout *infoBarLayout = qobject_cast<QHBoxLayout*>(ui->widget_3->layout());
+                if (!infoBarLayout) return;
 
-                // Ищем правый редактор в памяти Студии
-                CodeEditor *rightEditor = ui->widgetRightCharts->findChild<CodeEditor*>(QStringLiteral("m_rightCodeEditor"));
+                // Общий стиль для кнопок закрытия панелей (убирает пустые серые квадраты)
+                const QString closePaneButtonStyle = QStringLiteral(
+                    "QToolButton {"
+                    "  border: 1px solid #cbd5e1;"
+                    "  border-radius: 4px;"
+                    "  background-color: #f8fafc;"
+                    "  color: #64748b;"
+                    "  font-family: 'JetBrains Mono', monospace;"
+                    "  font-size: 11px;"
+                    "  font-weight: bold;"
+                    "}"
+                    "QToolButton:hover {"
+                    "  background-color: #fee2e2;"
+                    "  border-color: #ef4444;"
+                    "  color: #dc2626;"
+                    "}"
+                );
 
-                // ---------------------------------------------------------------------
-                // РЕЖИМ ВКЛЮЧЕНИЯ: ЧИСТАЯ СБОРКА С НУЛЯ (ЗАЩИТА ОТ НАЛОЖЕНИЯ ОКН)
-                // ---------------------------------------------------------------------
+                // -------------------------------------------------------------
+                // РЕЖИМ ВКЛЮЧЕНИЯ: АКТИВАЦИЯ ДВУХПАНЕЛЬНОГО РЕДАКТОРА
+                // -------------------------------------------------------------
                 if (checked) {
+                    // 1. Скрываем статусные индикаторы MLOps, освобождая место на верхнем баре[cite: 80, 81]
+                    if (this->lblHardwareStatus)   this->lblHardwareStatus->setVisible(false);
+                    if (this->lblDataCounter)      this->lblDataCounter->setVisible(false);
+                    if (this->lblSessionIndicator) this->lblSessionIndicator->setVisible(false);
+
+                    // 2. Скрываем миникарты в обоих редакторах[cite: 133]
+                    this->updateMinimapsVisibility(true);
+
+                    // 3. Подготовка контейнера правой панели
                     ui->widgetRightCharts->setVisible(true);
-                    ui->widgetRightCharts->setMinimumSize(QSize(0, 0));
-                    ui->widgetRightCharts->setMaximumSize(QSize(16777215, 16777215));
-
-                    // Если старый редактор чудом выжил в куче RAM — принудительно стираем его перед сборкой
-                    if (rightEditor) {
-                        rightEditor->deleteLater();
-                        rightEditor = nullptr;
-                    }
-
-                    qDebug() << " [UI ИНИЦИАЛИЗАЦИЯ]: Абсолютно чистая сборка widgetRightCharts под CodeEditor...";
-
-                    // Полностью пересоздаем макет, полностью вычищая застрявшие скрытые слои
-                    if (ui->widgetRightCharts->layout()) {
-                        delete ui->widgetRightCharts->layout();
-                    }
-                    QVBoxLayout *rightBoxLayout = new QVBoxLayout(ui->widgetRightCharts);
-                    rightBoxLayout->setContentsMargins(0, 0, 0, 0);
-                    rightBoxLayout->setSpacing(4);
-
-                    // Строим верхнюю мини-панель инструментов TopBar
-                    QWidget *clonedTopBar = new QWidget(ui->widgetRightCharts);
-                    QHBoxLayout *topBarLayout = new QHBoxLayout(clonedTopBar);
-                    topBarLayout->setContentsMargins(10, 4, 10, 4);
-                    topBarLayout->setSpacing(10);
-
-                    this->m_clonedFileComboBox = new QComboBox(clonedTopBar);
-                    this->m_clonedFileComboBox->setObjectName(QStringLiteral("m_clonedFileComboBox"));
-                    this->m_clonedFileComboBox->setFixedWidth(220);
-                    topBarLayout->addWidget(this->m_clonedFileComboBox);
-
-                    QToolButton *clonedCloseBtn = new QToolButton(clonedTopBar);
-                    clonedCloseBtn->setObjectName(QStringLiteral("m_clonedCloseButton"));
-                    clonedCloseBtn->setCursor(Qt::PointingHandCursor);
-                    clonedCloseBtn->setFixedSize(24, 24);
-
-                    if (origCloseBtn != nullptr) {
-                        clonedCloseBtn->setIcon(origCloseBtn->icon());
-                        clonedCloseBtn->setStyleSheet(origCloseBtn->styleSheet());
-                        clonedCloseBtn->setToolTip(origCloseBtn->toolTip());
-                    } else {
-                        clonedCloseBtn->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
-                        clonedCloseBtn->setStyleSheet(QStringLiteral(
-                                                          "QToolButton { border: 1px solid #cbd5e1; border-radius: 4px; background: #f8fafc; } "
-                                                          "QToolButton:hover { background: #fee2e2; }"
-                                                          ));
-                        clonedCloseBtn->setToolTip(QStringLiteral("Закрыть правый экран"));
-                    }
-                    topBarLayout->addWidget(clonedCloseBtn);
-
-                    this->m_clonedFuncComboBox = new QComboBox(clonedTopBar);
-                    this->m_clonedFuncComboBox->setObjectName(QStringLiteral("m_clonedFuncComboBox"));
-                    this->m_clonedFuncComboBox->setFixedWidth(220);
-                    topBarLayout->addWidget(this->m_clonedFuncComboBox);
-                    topBarLayout->addStretch(1);
-                    rightBoxLayout->addWidget(clonedTopBar);
-                    // =========================================================================
-                    // ЧАСТЬ 2: СОЗДАЕМ CODEEDITOR С НА ТИВНОЙ МИНИКАРТОЙ ИЗ CODEEDITOR.CPP
-                    // =========================================================================
-                    MinimapArea *rightMinimap = nullptr;
-                    CodeEditor::createEditorWithMinimap(ui->widgetRightCharts, rightEditor, rightMinimap);
-
-                    rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor"));
-                    rightEditor->setReadOnly(true);
-                    rightEditor->setStyleSheet(QStringLiteral(
-                                                   "QPlainTextEdit#m_rightCodeEditor { background-color: #ffffff; color: #1e293b; "
-                                                   "font-family: 'Source Code Pro', 'Monospace'; font-size: 13px; "
-                                                   "border: 1px solid #cbd5e1; border-radius: 4px; padding: 6px; }"
-                                                   ));
-                    rightBoxLayout->addWidget(rightEditor);
-
-                    rightEditor->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-                    rightEditor->setCursorWidth(2);
-
-                    // Включаем кастомную контекстную политику и привязываем ваше родное меню из codeeditor.cpp
-                    rightEditor->setContextMenuPolicy(Qt::CustomContextMenu);
-                    connect(rightEditor, &CodeEditor::customContextMenuRequested, rightEditor, &CodeEditor::showEditorContextMenu);
-
-                    if (rightMinimap) {
-                        rightMinimap->show();
-                    }
-
-                    // Монолитный графический цикл экстра-выделений (Подсветка строки + красные линии ошибок)
-                    connect(rightEditor, &QPlainTextEdit::cursorPositionChanged, this, [this, rightEditor]() {
-                        if (!rightEditor) return;
-
-                        QList<QTextEdit::ExtraSelection> extraSelections;
-
-                        // А. Маркируем мягким фоном текущую строку рабочей каретки
-                        QTextEdit::ExtraSelection selection;
-                        selection.format.setBackground(QColor(QStringLiteral("#f1f5f9")));
-                        selection.format.setProperty(QTextFormat::FullWidthSelection, true);
-                        selection.cursor = rightEditor->textCursor();
-                        selection.cursor.clearSelection();
-                        extraSelections.append(selection);
-
-                        // Б. Восстанавливаем красные волнистые линии pylsp, сохраненные в памяти виджета
-                        QList<int> cachedErrors = rightEditor->property("cached_pylsp_rows").value<QList<int>>();
-                        QTextCharFormat errorFormat;
-                        errorFormat.setUnderlineColor(QColor(Qt::red));
-                        errorFormat.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-
-                        for (int lineNum : std::as_const(cachedErrors)) {
-                            QTextBlock block = rightEditor->document()->findBlockByLineNumber(lineNum);
-                            if (block.isValid()) {
-                                QTextEdit::ExtraSelection errorSel;
-                                errorSel.format = errorFormat;
-                                errorSel.cursor = QTextCursor(block);
-                                errorSel.cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-                                extraSelections.append(errorSel);
-                            }
-                        }
-                        rightEditor->setSearchSelections(extraSelections);
-                    });
-
-                    PythonHighlighter *rightHighlighter = new PythonHighlighter(rightEditor->document());
-                    rightEditor->setProperty("jedi_highlighter", QVariant::fromValue(rightHighlighter));
-
-                    connect(clonedCloseBtn, &QToolButton::clicked, this, [this]() {
-                        if (this->btnSplitScreen && this->btnSplitScreen->isChecked()) {
-                            this->btnSplitScreen->setChecked(false);
-                            this->btnSplitScreen->animateClick();
-                        }
-                    });
-                    // ---------------------------------------------------------------------
-                    // ЧАСТЬ 3: АСИНХРОННОЕ ЗАПОЛНЕНИЕ ДАННЫХ И СВЯЗЫВАНИЕ НАВИГАЦИИ PYLSP
-                    // ---------------------------------------------------------------------
-                    if (this->m_clonedFileComboBox) {
-                        connect(this->m_clonedFileComboBox, &QComboBox::currentIndexChanged, this, [this, rightEditor](int index) {
-                            if (!this->m_clonedFileComboBox || !rightEditor || index < 0) return;
-
-                            QString originalFilename = this->m_clonedFileComboBox->itemText(index).trimmed();
-                            QString lowerFilename = originalFilename.toLower();
-
-                            QDir baseDir(this->currentOpenProjectPath);
-                            QString baseRootPath = baseDir.absolutePath();
-
-                            if (baseRootPath.endsWith(QStringLiteral("/notebooks")) || baseRootPath.endsWith(QStringLiteral("/notebooks/"))) {
-                                baseDir.cdUp();
-                                baseRootPath = baseDir.absolutePath();
-                            }
-
-                            QString targetFilePathLower = QDir::cleanPath(baseRootPath + QStringLiteral("/scripts/") + lowerFilename);
-                            QString targetFilePathOrig  = QDir::cleanPath(baseRootPath + QStringLiteral("/scripts/") + originalFilename);
-
-                            QString finalPath;
-                            if (QFile::exists(targetFilePathLower)) {
-                                finalPath = targetFilePathLower;
-                            } else if (QFile::exists(targetFilePathOrig)) {
-                                finalPath = targetFilePathOrig;
-                            } else {
-                                rightEditor->setPlainText(QString("--- Скрипт отсутствует в каталоге /z1/scripts/ ---"));
-                                return;
-                            }
-
-                            rightEditor->blockSignals(true);
-                            QFile file(finalPath);
-                            if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-                                QTextStream in(&file);
-                                in.setEncoding(QStringConverter::Utf8);
-                                rightEditor->setPlainText(in.readAll());
-                                file.close();
-                            }
-                            rightEditor->blockSignals(false);
-
-                            rightEditor->setObjectName(finalPath);
-                            rightEditor->document()->setProperty("is_right_panel", true);
-
-                            this->setProperty("isRightPanelFocused", true);
-                            this->validatePythonSyntax(finalPath);
-                            this->setProperty("isRightPanelFocused", false);
-
-                            QTextCursor startCursor = rightEditor->textCursor();
-                            startCursor.movePosition(QTextCursor::Start);
-                            rightEditor->setTextCursor(startCursor);
-                        });
-                    }
-
-                    // Асинхронный барьер наполнения комбобоксов
-                    QTimer::singleShot(0, this, [this, origFileCombo, rightEditor]() {
-                        if (this->m_clonedFileComboBox) this->m_clonedFileComboBox->blockSignals(true);
-                        if (this->m_clonedFuncComboBox) this->m_clonedFuncComboBox->blockSignals(true);
-
-                        if (this->m_clonedFileComboBox && origFileCombo) {
-                            this->m_clonedFileComboBox->clear();
-                            for (int i = 0; i < origFileCombo->count(); ++i) {
-                                this->m_clonedFileComboBox->addItem(origFileCombo->itemText(i), origFileCombo->itemData(i));
-                            }
-                            this->m_clonedFileComboBox->setCurrentIndex(origFileCombo->currentIndex());
-                        }
-
-                        QComboBox *origFuncCombo = this->findChild<QComboBox*>(QStringLiteral("comboMethods"));
-                        if (!origFuncCombo) origFuncCombo = this->findChild<QComboBox*>(QStringLiteral("functionComboBox"));
-
-                        if (this->m_clonedFuncComboBox && origFuncCombo) {
-                            this->m_clonedFuncComboBox->clear();
-                            for (int i = 0; i < origFuncCombo->count(); ++i) {
-                                this->m_clonedFuncComboBox->addItem(origFuncCombo->itemText(i), origFuncCombo->itemData(i));
-                            }
-                            this->m_clonedFuncComboBox->setCurrentIndex(origFuncCombo->currentIndex());
-
-                            QObject::disconnect(this->m_clonedFuncComboBox, &QComboBox::currentIndexChanged, nullptr, nullptr);
-                            connect(this->m_clonedFuncComboBox, &QComboBox::currentIndexChanged, this, [this, rightEditor](int idx) {
-                                if (!this->m_clonedFuncComboBox || !rightEditor || idx < 0) return;
-
-                                QVariant lineData = this->m_clonedFuncComboBox->itemData(idx);
-                                if (lineData.isValid()) {
-                                    int targetLine = lineData.toInt();
-                                    QTextDocument *doc = rightEditor->document();
-                                    QTextBlock block = doc->findBlockByLineNumber(targetLine - 1);
-                                    if (block.isValid()) {
-                                        QTextCursor cursor(block);
-                                        rightEditor->setTextCursor(cursor);
-                                        rightEditor->ensureCursorVisible();
-                                    }
-                                }
-                            });
-                        }
-
-                        if (this->m_clonedFileComboBox) {
-                            this->m_clonedFileComboBox->blockSignals(false);
-                            emit this->m_clonedFileComboBox->currentIndexChanged(this->m_clonedFileComboBox->currentIndex());
-                        }
-                        if (this->m_clonedFuncComboBox) this->m_clonedFuncComboBox->blockSignals(false);
-                    });
-
-                    // Сведение геометрии горизонтального сплиттера 50/50
-                    int availableWidth = ui->mainHorizontalSplitter->width();
-                    if (availableWidth <= 0) availableWidth = this->width() - 68;
-                    int halfWidth = availableWidth / 2;
-                    ui->mainHorizontalSplitter->setSizes(QList<int>({halfWidth, halfWidth}));
-
-                    if (mainVerticalSplitter) {
-                        int currentHeight = this->height();
-                        mainVerticalSplitter->setSizes(QList<int>({currentHeight, 0}));
-                    }
-                }
-                // =========================================================================
-                // РЕЖИМ ВЫКЛЮЧЕНИЯ: ХИРУРГИЧЕСКОЕ УНИЧТОЖЕНИЕ ОБЪЕКТОВ ДЛЯ ИСКЛЮЧЕНИЯ НАЛОЖЕНИЯ
-                // =========================================================================
-                else {
-                    if (this->m_clonedFileComboBox != nullptr) {
-                        QObject::disconnect(this->m_clonedFileComboBox, nullptr, nullptr, nullptr);
-                        this->m_clonedFileComboBox = nullptr;
-                    }
-                    if (this->m_clonedFuncComboBox != nullptr) {
-                        this->m_clonedFuncComboBox = nullptr;
-                    }
-
-                    // Насильно деинсталлируем правый CodeEditor и его миникарту из кучи RAM Linux
-                    if (rightEditor) {
-                        rightEditor->setVisible(false);
-                        rightEditor->deleteLater();
-                    }
-
-                    // Безопасно очищаем внутренний Layout контейнера widgetRightCharts
                     if (ui->widgetRightCharts->layout()) {
                         QLayoutItem *child;
                         while ((child = ui->widgetRightCharts->layout()->takeAt(0)) != nullptr) {
-                            if (child->widget()) {
-                                child->widget()->deleteLater();
-                            }
+                            if (child->widget()) child->widget()->deleteLater();
                             delete child;
                         }
                         delete ui->widgetRightCharts->layout();
                     }
 
-                    ui->widgetRightCharts->setVisible(false);
-                    if (ui->mainHorizontalSplitter) {
-                        ui->mainHorizontalSplitter->setSizes(QList<int>({this->width(), 0}));
-                        ui->mainHorizontalSplitter->setCollapsible(0, false);
-                    }
-                }
+                    QVBoxLayout *rightLayout = new QVBoxLayout(ui->widgetRightCharts);
+                    rightLayout->setContentsMargins(0, 0, 0, 0);
+                    rightLayout->setSpacing(0);
 
-                ui->mainHorizontalSplitter->update();
-                if (mainVerticalSplitter) mainVerticalSplitter->update();
-                if (this->layout()) this->layout()->activate();
+                    // Создание правого редактора с идентичным шрифтом и настройками[cite: 83, 167]
+                    this->rightEditor = new CodeEditor(ui->widgetRightCharts);
+                    this->rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor"));
+                    this->rightEditor->setReadOnly(false);
+                    this->rightEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                    this->rightEditor->setContextMenuPolicy(Qt::CustomContextMenu);
+                    connect(this->rightEditor, &CodeEditor::customContextMenuRequested,
+                            this->rightEditor, &CodeEditor::showEditorContextMenu);
+
+                    // Синхронизация шрифта с левым редактором (JetBrains Mono, 11 pt)[cite: 52, 167]
+                    QFont codeFont(QStringLiteral("JetBrains Mono"), 11);
+                    codeFont.setStyleHint(QFont::Monospace);
+                    codeFont.setFixedPitch(true);
+                    this->rightEditor->setFont(codeFont);
+                    if (this->rightEditor->document()) {
+                        this->rightEditor->document()->setDefaultFont(codeFont);
+                    }
+                    QFontMetrics fm(codeFont);
+                    this->rightEditor->setTabStopDistance(fm.horizontalAdvance(QLatin1Char(' ')) * 4);
+
+                    // Подсветка синтаксиса Python[cite: 84]
+                    PythonHighlighter *highlighter = new PythonHighlighter(this->rightEditor->document());
+                    this->rightEditor->setProperty("jedi_highlighter", QVariant::fromValue(highlighter));
+
+                    rightLayout->addWidget(this->rightEditor);
+
+                    // 4. Кнопка закрытия ЛЕВОЙ панели (с иконкой ✕ вместо пустого квадрата)
+                    if (!this->m_btnCloseLeftPane) {
+                        this->m_btnCloseLeftPane = new QToolButton(ui->widget_3);
+                        this->m_btnCloseLeftPane->setObjectName(QStringLiteral("btnCloseLeftPane"));
+                        this->m_btnCloseLeftPane->setText(QStringLiteral("✕"));
+                        this->m_btnCloseLeftPane->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
+                        this->m_btnCloseLeftPane->setToolTip(QStringLiteral("Закрыть левую панель редактора"));
+                        this->m_btnCloseLeftPane->setFixedSize(22, 22);
+                        this->m_btnCloseLeftPane->setStyleSheet(closePaneButtonStyle);
+
+                        // Монтируем сразу за координатами левой каретки
+                        int idx = infoBarLayout->indexOf(ui->cursorPosLabel);
+                        if (idx != -1) {
+                            infoBarLayout->insertWidget(idx + 1, this->m_btnCloseLeftPane);
+                        } else {
+                            infoBarLayout->addWidget(this->m_btnCloseLeftPane);
+                        }
+
+                        connect(this->m_btnCloseLeftPane, &QToolButton::clicked, this, [this]() {
+                            if (this->rightEditor && !this->rightEditor->toPlainText().isEmpty()) {
+                                QWidget *curPage = ui->centralStackedWidget->currentWidget();
+                                CodeEditor *leftEd = curPage ? curPage->findChild<CodeEditor*>() : nullptr;
+                                if (leftEd) {
+                                    leftEd->setPlainText(this->rightEditor->toPlainText());
+                                    leftEd->setObjectName(this->rightEditor->objectName());
+                                }
+                            }
+                            this->btnSplitScreen->setChecked(false);
+                            this->btnSplitScreen->clicked(false);
+                        });
+                    }
+                    this->m_btnCloseLeftPane->setVisible(true);
+
+                    // Принудительно приводим координаты левой панели к новому формату
+                    this->updateCursorPositionIndicator();
+
+                    // 5. Контейнер элементов управления ПРАВОЙ панели
+                    if (!this->m_rightToolbarGroup) {
+                        this->m_rightToolbarGroup = new QWidget(ui->widget_3);
+                        this->m_rightToolbarGroup->setObjectName(QStringLiteral("rightToolbarGroup"));
+                        QHBoxLayout *groupLayout = new QHBoxLayout(this->m_rightToolbarGroup);
+                        groupLayout->setContentsMargins(0, 0, 0, 0);
+                        groupLayout->setSpacing(6);
+
+                        // Тонкий вертикальный разделитель между левой и правой группой на баре
+                        QFrame *sep = new QFrame(this->m_rightToolbarGroup);
+                        sep->setFrameShape(QFrame::VLine);
+                        sep->setFrameShadow(QFrame::Plain);
+                        sep->setStyleSheet(QStringLiteral("color: #cbd5e1; background-color: #cbd5e1; width: 1px; margin: 2px 4px;"));
+                        groupLayout->addWidget(sep);
+
+                        // Выбор файла в правой панели
+                        this->m_rightFileComboBox = new QComboBox(this->m_rightToolbarGroup);
+                        this->m_rightFileComboBox->setFixedWidth(180);
+                        groupLayout->addWidget(this->m_rightFileComboBox);
+
+                        // Закрытие активного файла в правой панели
+                        this->m_btnRightCloseFile = new QToolButton(this->m_rightToolbarGroup);
+                        this->m_btnRightCloseFile->setText(QStringLiteral("✕"));
+                        this->m_btnRightCloseFile->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
+                        this->m_btnRightCloseFile->setToolTip(QStringLiteral("Закрыть файл в правой панели"));
+                        this->m_btnRightCloseFile->setFixedSize(22, 22);
+                        this->m_btnRightCloseFile->setStyleSheet(closePaneButtonStyle);
+                        groupLayout->addWidget(this->m_btnRightCloseFile);
+
+                        // Выбор метода/функции
+                        this->m_rightFuncComboBox = new QComboBox(this->m_rightToolbarGroup);
+                        this->m_rightFuncComboBox->setFixedWidth(180);
+                        groupLayout->addWidget(this->m_rightFuncComboBox);
+
+                        // Координаты правой каретки
+                        this->m_lblRightCursorPos = new QLabel(QStringLiteral("Стр 1, Кол 1"), this->m_rightToolbarGroup);
+                        this->m_lblRightCursorPos->setFont(QFont(QStringLiteral("JetBrains Mono"), 9));
+                        this->m_lblRightCursorPos->setStyleSheet(QStringLiteral("color: #475569; padding: 0 4px;"));
+                        groupLayout->addWidget(this->m_lblRightCursorPos);
+
+                        // Кнопка закрытия ПРАВОЙ панели (с иконкой ✕)
+                        this->m_btnCloseRightPane = new QToolButton(this->m_rightToolbarGroup);
+                        this->m_btnCloseRightPane->setText(QStringLiteral("✕"));
+                        this->m_btnCloseRightPane->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
+                        this->m_btnCloseRightPane->setToolTip(QStringLiteral("Закрыть правую панель редактора"));
+                        this->m_btnCloseRightPane->setFixedSize(22, 22);
+                        this->m_btnCloseRightPane->setStyleSheet(closePaneButtonStyle);
+                        groupLayout->addWidget(this->m_btnCloseRightPane);
+
+                        infoBarLayout->addWidget(this->m_rightToolbarGroup);
+
+                        // Сигнал закрытия правой панели
+                        connect(this->m_btnCloseRightPane, &QToolButton::clicked, this, [this]() {
+                            this->btnSplitScreen->setChecked(false);
+                            this->btnSplitScreen->clicked(false);
+                        });
+                    }
+                    this->m_rightToolbarGroup->setVisible(true);
+
+                    // 6. Наполнение файлов и навигация для правого редактора
+                    if (this->m_rightFileComboBox && ui->fileComboBox) {
+                        this->m_rightFileComboBox->blockSignals(true);
+                        this->m_rightFileComboBox->clear();
+                        for (int i = 0; i < ui->fileComboBox->count(); ++i) {
+                            this->m_rightFileComboBox->addItem(ui->fileComboBox->itemText(i), ui->fileComboBox->itemData(i));
+                        }
+                        int defaultRightIdx = (ui->fileComboBox->count() > 1) ? 1 : ui->fileComboBox->currentIndex();
+                        this->m_rightFileComboBox->setCurrentIndex(defaultRightIdx);
+                        this->m_rightFileComboBox->blockSignals(false);
+                    }
+
+                    connect(this->m_rightFileComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                            this, [this](int idx) {
+                        if (!this->rightEditor || idx < 0) return;
+                        QString targetPath = this->m_rightFileComboBox->itemData(idx).toString();
+                        if (targetPath.isEmpty()) return;
+
+                        QFile f(targetPath);
+                        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                            QTextStream in(&f);
+                            this->rightEditor->setPlainText(in.readAll());
+                            this->rightEditor->setObjectName(targetPath);
+                            f.close();
+                        }
+                    });
+
+                    // Отслеживание каретки правого редактора в унифицированном формате
+                    connect(this->rightEditor, &QPlainTextEdit::cursorPositionChanged, this, [this]() {
+                        if (!this->rightEditor || !this->m_lblRightCursorPos) return;
+                        QTextCursor cur = this->rightEditor->textCursor();
+                        this->m_lblRightCursorPos->setText(QString("Стр %1, Кол %2")
+                            .arg(cur.blockNumber() + 1)
+                            .arg(cur.columnNumber() + 1));
+                    });
+
+                    emit this->m_rightFileComboBox->currentIndexChanged(this->m_rightFileComboBox->currentIndex());
+
+                    // 7. Строгое деление ширины 50 / 50
+                    ui->mainHorizontalSplitter->setStretchFactor(0, 1);
+                    ui->mainHorizontalSplitter->setStretchFactor(1, 1);
+                    ui->centralStackedWidget->setMinimumWidth(0);
+                    ui->widgetRightCharts->setMinimumWidth(0);
+
+                    int totalW = ui->mainHorizontalSplitter->width();
+                    if (totalW <= 0) totalW = this->width() - 68;
+                    int halfW = (totalW - ui->mainHorizontalSplitter->handleWidth()) / 2;
+                    ui->mainHorizontalSplitter->setSizes(QList<int>({halfW, halfW}));
+
+                    QTimer::singleShot(0, this, [this]() {
+                        if (!ui->mainHorizontalSplitter || !ui->widgetRightCharts->isVisible()) return;
+                        int currentTotal = ui->mainHorizontalSplitter->width();
+                        if (currentTotal > 0) {
+                            int half = (currentTotal - ui->mainHorizontalSplitter->handleWidth()) / 2;
+                            ui->mainHorizontalSplitter->setSizes(QList<int>({half, half}));
+                        }
+                    });
+                }
+                // -------------------------------------------------------------
+                // РЕЖИМ ВЫКЛЮЧЕНИЯ: ВОЗВРАТ К ОДНОПАНЕЛЬНОМУ РЕДАКТОРУ
+                // -------------------------------------------------------------
+                else {
+                    // 1. Возвращаем видимость индикаторов MLOps[cite: 80, 81]
+                    if (this->lblHardwareStatus)   this->lblHardwareStatus->setVisible(true);
+                    if (this->lblDataCounter)      this->lblDataCounter->setVisible(true);
+                    if (this->lblSessionIndicator) this->lblSessionIndicator->setVisible(true);
+
+                    // 2. Возвращаем миникарту[cite: 133]
+                    this->updateMinimapsVisibility(false);
+
+                    // 3. Скрываем управляющие элементы сплита на тулбаре
+                    if (this->m_rightToolbarGroup) {
+                        this->m_rightToolbarGroup->setVisible(false);
+                    }
+                    if (this->m_btnCloseLeftPane) {
+                        this->m_btnCloseLeftPane->setVisible(false);
+                    }
+
+                    // 4. Очищаем правый редактор
+                    if (this->rightEditor) {
+                        this->rightEditor->deleteLater();
+                        this->rightEditor = nullptr;
+                    }
+
+                    // 5. Сворачиваем правую панель
+                    ui->widgetRightCharts->setVisible(false);
+                    ui->mainHorizontalSplitter->setSizes(QList<int>({this->width(), 0}));
+                    ui->mainHorizontalSplitter->setCollapsible(0, false);
+                }
             });
 
             // 5. [КРИТИЧЕСКИЙ UX-ШАГ]: Добавляем жесткий пустой зазор в 8 пикселей
@@ -2728,14 +2786,14 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
             // ГАРАНТИЯ 100%: Принудительно намертво прячем нижнюю панель логов, чтобы она не вылезала!
             if (panelOther) {
-                panelOther->setVisible(false);
-                panelOther->hide();
-                if (mainVerticalSplitter) {
-                    QScreen *screen = QGuiApplication::primaryScreen();
-                    int safeHeight = screen ? screen->availableGeometry().height() : 800;
-                    mainVerticalSplitter->setSizes(QList<int>({safeHeight, 0}));
-                }
-            }
+                   panelOther->setVisible(false);
+                   panelOther->hide();
+                   if (mainVerticalSplitter) {
+                       int currentH = mainVerticalSplitter->height();
+                       if (currentH <= 0) currentH = 600;
+                       mainVerticalSplitter->setSizes(QList<int>({currentH, 0}));
+                   }
+               }
 
             if (ui->openFilesContainer && ui->leftVerticalSplitter) {
                 ui->openFilesContainer->setVisible(true);
@@ -4642,246 +4700,246 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // ОСНОВНОЙ КОННЕКТ УПРАВЛЕНИЯ РЕЖИМОМ ОТЛАДКИ (DEBUG MODE)
     // =========================================================================
     connect(actDebug, &QAction::triggered, this, [this](bool checked) {
-        QToolButton *sideDebugBtn = this->leftSideBarContainer
-                ? this->leftSideBarContainer->findChild<QToolButton*>("Дебаг") : nullptr;
-        QLabel *sideDebugLbl = sideDebugBtn ? sideDebugBtn->findChild<QLabel*>() : nullptr;
+        // QToolButton *sideDebugBtn = this->leftSideBarContainer
+        //         ? this->leftSideBarContainer->findChild<QToolButton*>("Дебаг") : nullptr;
+        // QLabel *sideDebugLbl = sideDebugBtn ? sideDebugBtn->findChild<QLabel*>() : nullptr;
 
-        if (checked) {
-            // 1. Проверка сохранения кода
-            if (!this->showSaveConfirmationDialog()) {
-                actDebug->setChecked(false);
-                return;
-            }
+        // if (checked) {
+        //     // 1. Проверка сохранения кода
+        //     if (!this->showSaveConfirmationDialog()) {
+        //         actDebug->setChecked(false);
+        //         return;
+        //     }
 
-            // 2. Проверка открытого проекта
-            if (this->currentOpenProjectPath.isEmpty()) {
-                this->sendSystemNotification("Debug", "Ошибка: Нет открытого проекта!");
-                actDebug->setChecked(false);
-                return;
-            }
+        //     // 2. Проверка открытого проекта
+        //     if (this->currentOpenProjectPath.isEmpty()) {
+        //         this->sendSystemNotification("Debug", "Ошибка: Нет открытого проекта!");
+        //         actDebug->setChecked(false);
+        //         return;
+        //     }
 
-            // 3. Получение активной вкладки и имени файла
-            QWidget *currentPage = ui->centralStackedWidget->currentWidget();
-            if (!currentPage || currentPage->objectName().isEmpty() || currentPage->objectName() == "MAIN_SCREEN") {
-                this->sendSystemNotification("Debug", "Выберите файл .py в редакторе для запуска отладки.");
-                actDebug->setChecked(false);
-                return;
-            }
+        //     // 3. Получение активной вкладки и имени файла
+        //     QWidget *currentPage = ui->centralStackedWidget->currentWidget();
+        //     if (!currentPage || currentPage->objectName().isEmpty() || currentPage->objectName() == "MAIN_SCREEN") {
+        //         this->sendSystemNotification("Debug", "Выберите файл .py в редакторе для запуска отладки.");
+        //         actDebug->setChecked(false);
+        //         return;
+        //     }
 
-            QString activeScript = currentPage->objectName();
-            if (!activeScript.endsWith(".py", Qt::CaseInsensitive)) {
-                this->sendSystemNotification("Debug", "Отладка поддерживается только для чистых файлов .py");
-                actDebug->setChecked(false);
-                return;
-            }
+        //     QString activeScript = currentPage->objectName();
+        //     if (!activeScript.endsWith(".py", Qt::CaseInsensitive)) {
+        //         this->sendSystemNotification("Debug", "Отладка поддерживается только для чистых файлов .py");
+        //         actDebug->setChecked(false);
+        //         return;
+        //     }
 
-            if (sideDebugLbl) sideDebugLbl->setText("Стоп дебаг");
-            if (ui->statusbar) {
-                ui->statusbar->showMessage("Режим отладки активирован. Ожидание подключения к debugpy...", 5000);
-            }
+        //     if (sideDebugLbl) sideDebugLbl->setText("Стоп дебаг");
+        //     if (ui->statusbar) {
+        //         ui->statusbar->showMessage("Режим отладки активирован. Ожидание подключения к debugpy...", 5000);
+        //     }
 
-            // -----------------------------------------------------------------
-            // 4. МИНИКАРТА И ВЕРТИКАЛЬНЫЙ СКРОЛЛБАР В РЕДАКТОРЕ
-            // -----------------------------------------------------------------
-            // Скрываем миникарту (MinimapArea) с линзой:
-            const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
-            for (MinimapArea *mm : minimaps) {
-                if (mm) mm->setVisible(false);
-            }
+        //     // -----------------------------------------------------------------
+        //     // 4. МИНИКАРТА И ВЕРТИКАЛЬНЫЙ СКРОЛЛБАР В РЕДАКТОРЕ
+        //     // -----------------------------------------------------------------
+        //     // Скрываем миникарту (MinimapArea) с линзой:
+        //     const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
+        //     for (MinimapArea *mm : minimaps) {
+        //         if (mm) mm->setVisible(false);
+        //     }
 
-            // Включаем нативный вертикальный скроллбар во всех редакторах кода:
-            const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
-            for (CodeEditor *ed : editors) {
-                if (ed) {
-                    ed->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-                    if (ed->verticalScrollBar()) {
-                        ed->verticalScrollBar()->setVisible(true);
-                        ed->verticalScrollBar()->setStyleSheet(
-                                    "QScrollBar:vertical {"
-                                    "    width: 12px;"
-                                    "    background: #f8fafc;"
-                                    "    margin: 0px;"
-                                    "    border: none;"
-                                    "}"
-                                    "QScrollBar::handle:vertical {"
-                                    "    background: #cbd5e1;"
-                                    "    min-height: 24px;"
-                                    "    border-radius: 4px;"
-                                    "}"
-                                    "QScrollBar::handle:vertical:hover {"
-                                    "    background: #94a3b8;"
-                                    "}"
-                                    );
-                    }
-                }
-            }
+        //     // Включаем нативный вертикальный скроллбар во всех редакторах кода:
+        //     const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+        //     for (CodeEditor *ed : editors) {
+        //         if (ed) {
+        //             ed->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        //             if (ed->verticalScrollBar()) {
+        //                 ed->verticalScrollBar()->setVisible(true);
+        //                 ed->verticalScrollBar()->setStyleSheet(
+        //                             "QScrollBar:vertical {"
+        //                             "    width: 12px;"
+        //                             "    background: #f8fafc;"
+        //                             "    margin: 0px;"
+        //                             "    border: none;"
+        //                             "}"
+        //                             "QScrollBar::handle:vertical {"
+        //                             "    background: #cbd5e1;"
+        //                             "    min-height: 24px;"
+        //                             "    border-radius: 4px;"
+        //                             "}"
+        //                             "QScrollBar::handle:vertical:hover {"
+        //                             "    background: #94a3b8;"
+        //                             "}"
+        //                             );
+        //             }
+        //         }
+        //     }
 
-            // -----------------------------------------------------------------
-            // 5. ПОКАЗ И ГЕОМЕТРИЯ НИЖНЕЙ ПАНЕЛИ (СТЕК ВЫЗОВОВ)
-            // -----------------------------------------------------------------
-            if (panelOther) {
-                panelOther->setContentsMargins(0, 0, 0, 0);
-                if (panelOther->layout()) {
-                    panelOther->layout()->setContentsMargins(0, 0, 0, 0);
-                    panelOther->layout()->setSpacing(0);
-                }
+        //     // -----------------------------------------------------------------
+        //     // 5. ПОКАЗ И ГЕОМЕТРИЯ НИЖНЕЙ ПАНЕЛИ (СТЕК ВЫЗОВОВ)
+        //     // -----------------------------------------------------------------
+        //     if (panelOther) {
+        //         panelOther->setContentsMargins(0, 0, 0, 0);
+        //         if (panelOther->layout()) {
+        //             panelOther->layout()->setContentsMargins(0, 0, 0, 0);
+        //             panelOther->layout()->setSpacing(0);
+        //         }
 
-                // Высота 42px гарантирует, что кнопки с иконками не срежутся снизу:
-                QStackedWidget *menuStack = panelOther->findChild<QStackedWidget*>("menuSwitcherStack");
-                if (menuStack) {
-                    menuStack->setFixedHeight(42);
-                    menuStack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-                    menuStack->setCurrentIndex(1); // Тулбар отладки
+        //         // Высота 42px гарантирует, что кнопки с иконками не срежутся снизу:
+        //         QStackedWidget *menuStack = panelOther->findChild<QStackedWidget*>("menuSwitcherStack");
+        //         if (menuStack) {
+        //             menuStack->setFixedHeight(42);
+        //             menuStack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        //             menuStack->setCurrentIndex(1); // Тулбар отладки
 
-                    // Обнуляем лишние отступы макета страницы с кнопками
-                    if (menuStack->currentWidget() && menuStack->currentWidget()->layout()) {
-                        menuStack->currentWidget()->layout()->setContentsMargins(6, 2, 6, 2);
-                        menuStack->currentWidget()->layout()->setSpacing(4);
-                    }
-                }
+        //             // Обнуляем лишние отступы макета страницы с кнопками
+        //             if (menuStack->currentWidget() && menuStack->currentWidget()->layout()) {
+        //                 menuStack->currentWidget()->layout()->setContentsMargins(6, 2, 6, 2);
+        //                 menuStack->currentWidget()->layout()->setSpacing(4);
+        //             }
+        //         }
 
-                // Включаем стек вызовов
-                QStackedWidget *mainStack = panelOther->findChild<QStackedWidget*>("stackedWidget");
-                if (mainStack) {
-                    mainStack->setCurrentIndex(1);
-                }
+        //         // Включаем стек вызовов
+        //         QStackedWidget *mainStack = panelOther->findChild<QStackedWidget*>("stackedWidget");
+        //         if (mainStack) {
+        //             mainStack->setCurrentIndex(1);
+        //         }
 
-                // Скрываем нижнюю панель ошибок
-                QWidget *problemsContainer = panelOther->findChild<QWidget*>("problemsContainer");
-                if (problemsContainer) {
-                    problemsContainer->hide();
-                }
+        //         // Скрываем нижнюю панель ошибок
+        //         QWidget *problemsContainer = panelOther->findChild<QWidget*>("problemsContainer");
+        //         if (problemsContainer) {
+        //             problemsContainer->hide();
+        //         }
 
-                // Задаем строгую компактную высоту нижней панели:
-                panelOther->setMinimumHeight(150);
-                panelOther->setMaximumHeight(220);
-                panelOther->setFixedHeight(190);
+        //         // Задаем строгую компактную высоту нижней панели:
+        //         panelOther->setMinimumHeight(150);
+        //         panelOther->setMaximumHeight(220);
+        //         panelOther->setFixedHeight(190);
 
-                panelOther->setVisible(true);
-                panelOther->show();
-            }
+        //         panelOther->setVisible(true);
+        //         panelOther->show();
+        //     }
 
-            // -----------------------------------------------------------------
-            // 6. НАСТРОЙКА ВЕРТИКАЛЬНОГО СПЛИТТЕРА (КОД + ПАНЕЛЬ)
-            // -----------------------------------------------------------------
-            if (mainVerticalSplitter) {
-                mainVerticalSplitter->setContentsMargins(0, 0, 0, 0);
-                if (mainVerticalSplitter->layout()) {
-                    mainVerticalSplitter->layout()->setContentsMargins(0, 0, 0, 0);
-                }
+        //     // -----------------------------------------------------------------
+        //     // 6. НАСТРОЙКА ВЕРТИКАЛЬНОГО СПЛИТТЕРА (КОД + ПАНЕЛЬ)
+        //     // -----------------------------------------------------------------
+        //     if (mainVerticalSplitter) {
+        //         mainVerticalSplitter->setContentsMargins(0, 0, 0, 0);
+        //         if (mainVerticalSplitter->layout()) {
+        //             mainVerticalSplitter->layout()->setContentsMargins(0, 0, 0, 0);
+        //         }
 
-                // Верхний редактор забирает всё пространство (stretch 1), панель держит 190px (stretch 0)
-                mainVerticalSplitter->setStretchFactor(0, 1);
-                mainVerticalSplitter->setStretchFactor(1, 0);
+        //         // Верхний редактор забирает всё пространство (stretch 1), панель держит 190px (stretch 0)
+        //         mainVerticalSplitter->setStretchFactor(0, 1);
+        //         mainVerticalSplitter->setStretchFactor(1, 0);
 
-                int totalH = mainVerticalSplitter->height();
-                if (totalH <= 0) totalH = this->height();
-                if (totalH <= 0) totalH = 800;
+        //         int totalH = mainVerticalSplitter->height();
+        //         if (totalH <= 0) totalH = this->height();
+        //         if (totalH <= 0) totalH = 800;
 
-                int bottomH = 190;
-                int topH = qMax(200, totalH - bottomH);
-                mainVerticalSplitter->setSizes(QList<int>() << topH << bottomH);
-            }
+        //         int bottomH = 190;
+        //         int topH = qMax(200, totalH - bottomH);
+        //         mainVerticalSplitter->setSizes(QList<int>() << topH << bottomH);
+        //     }
 
-            // -----------------------------------------------------------------
-            // 7. ПОКАЗ ПРАВОЙ ПАНЕЛИ ДЕБАГА
-            // -----------------------------------------------------------------
-            if (ui->rightDebugPanel) {
-                ui->rightDebugPanel->setContentsMargins(0, 0, 0, 0);
-                if (ui->rightDebugPanel->layout()) {
-                    ui->rightDebugPanel->layout()->setContentsMargins(0, 0, 0, 0);
-                }
-                ui->rightDebugPanel->setVisible(true);
-                ui->rightDebugPanel->show();
-                ui->rightDebugPanel->setFixedWidth(330);
-                ui->rightDebugPanel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
-            }
+        //     // -----------------------------------------------------------------
+        //     // 7. ПОКАЗ ПРАВОЙ ПАНЕЛИ ДЕБАГА
+        //     // -----------------------------------------------------------------
+        //     if (ui->rightDebugPanel) {
+        //         ui->rightDebugPanel->setContentsMargins(0, 0, 0, 0);
+        //         if (ui->rightDebugPanel->layout()) {
+        //             ui->rightDebugPanel->layout()->setContentsMargins(0, 0, 0, 0);
+        //         }
+        //         ui->rightDebugPanel->setVisible(true);
+        //         ui->rightDebugPanel->show();
+        //         ui->rightDebugPanel->setFixedWidth(330);
+        //         ui->rightDebugPanel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+        //     }
 
-            // Выравниваем левый док-виджет
-            if (ui->leftDockWidget) {
-                ui->leftDockWidget->setContentsMargins(0, 0, 0, 0);
-                if (ui->leftDockWidget->widget() && ui->leftDockWidget->widget()->layout()) {
-                    ui->leftDockWidget->widget()->layout()->setContentsMargins(0, 0, 0, 0);
-                }
-            }
+        //     // Выравниваем левый док-виджет
+        //     if (ui->leftDockWidget) {
+        //         ui->leftDockWidget->setContentsMargins(0, 0, 0, 0);
+        //         if (ui->leftDockWidget->widget() && ui->leftDockWidget->widget()->layout()) {
+        //             ui->leftDockWidget->widget()->layout()->setContentsMargins(0, 0, 0, 0);
+        //         }
+        //     }
 
-            // -----------------------------------------------------------------
-            // 8. ПЕРЕДАЧА ТОЧЕК ОСТАНОВА И СТАРТ СЕССИИ DEBUGGER
-            // -----------------------------------------------------------------
-            QList<int> currentBreakpoints;
-            CodeEditor *activeEditor = currentPage->findChild<CodeEditor*>();
-            if (!activeEditor) {
-                activeEditor = qobject_cast<CodeEditor*>(currentPage);
-            }
-            if (activeEditor) {
-                currentBreakpoints = activeEditor->getActiveBreakpoints();
-            }
+        //     // -----------------------------------------------------------------
+        //     // 8. ПЕРЕДАЧА ТОЧЕК ОСТАНОВА И СТАРТ СЕССИИ DEBUGGER
+        //     // -----------------------------------------------------------------
+        //     QList<int> currentBreakpoints;
+        //     CodeEditor *activeEditor = currentPage->findChild<CodeEditor*>();
+        //     if (!activeEditor) {
+        //         activeEditor = qobject_cast<CodeEditor*>(currentPage);
+        //     }
+        //     if (activeEditor) {
+        //         currentBreakpoints = activeEditor->getActiveBreakpoints();
+        //     }
 
-            QSettings ideConfig(QDir::homePath() + "/.config/PyTorchStudio/IDE.conf", QSettings::IniFormat);
-            QString activeVenv = ideConfig.value("python/global_venv_path").toString();
-            if (activeVenv.isEmpty()) {
-                activeVenv = this->currentOpenProjectPath + "/venv";
-            }
+        //     QSettings ideConfig(QDir::homePath() + "/.config/PyTorchStudio/IDE.conf", QSettings::IniFormat);
+        //     QString activeVenv = ideConfig.value("python/global_venv_path").toString();
+        //     if (activeVenv.isEmpty()) {
+        //         activeVenv = this->currentOpenProjectPath + "/venv";
+        //     }
 
-            if (this->pyDebugger) {
-                this->pyDebugger->updateBreakpoints(activeScript, currentBreakpoints);
-                this->pyDebugger->startDebugSession(this->currentOpenProjectPath, activeScript, activeVenv);
-            }
+        //     if (this->pyDebugger) {
+        //         this->pyDebugger->updateBreakpoints(activeScript, currentBreakpoints);
+        //         this->pyDebugger->startDebugSession(this->currentOpenProjectPath, activeScript, activeVenv);
+        //     }
 
-        } else {
-            // =================================================================
-            // ВЕТКА ОТКЛЮЧЕНИЯ: ПОЛЬЗОВАТЕЛЬ НАЖАЛ "СТОП ДЕБАГ"
-            // =================================================================
-            if (sideDebugLbl) sideDebugLbl->setText("Дебаг");
+        // } else {
+        //     // =================================================================
+        //     // ВЕТКА ОТКЛЮЧЕНИЯ: ПОЛЬЗОВАТЕЛЬ НАЖАЛ "СТОП ДЕБАГ"
+        //     // =================================================================
+        //     if (sideDebugLbl) sideDebugLbl->setText("Дебаг");
 
-            if (this->pyDebugger) {
-                this->pyDebugger->stopDebugSession();
-            }
+        //     if (this->pyDebugger) {
+        //         this->pyDebugger->stopDebugSession();
+        //     }
 
-            // 1. Возвращаем миникарту (MinimapArea) с линзой обратно
-            const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
-            for (MinimapArea *mm : minimaps) {
-                if (mm) mm->setVisible(true);
-            }
+        //     // 1. Возвращаем миникарту (MinimapArea) с линзой обратно
+        //     const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
+        //     for (MinimapArea *mm : minimaps) {
+        //         if (mm) mm->setVisible(true);
+        //     }
 
-            // 2. Отключаем отдельный скроллбар (если в обычном режиме используется миникарта)
-            const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
-            for (CodeEditor *ed : editors) {
-                if (ed) {
-                    ed->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-                }
-            }
+        //     // 2. Отключаем отдельный скроллбар (если в обычном режиме используется миникарта)
+        //     const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+        //     for (CodeEditor *ed : editors) {
+        //         if (ed) {
+        //             ed->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        //         }
+        //     }
 
-            // 3. Скрываем панель дебага и возвращаем редактору 100% высоты
-            if (panelOther) {
-                panelOther->setVisible(false);
-                panelOther->hide();
-                panelOther->setMaximumHeight(QWIDGETSIZE_MAX); // Снимаем лимит высоты
-            }
+        //     // 3. Скрываем панель дебага и возвращаем редактору 100% высоты
+        //     if (panelOther) {
+        //         panelOther->setVisible(false);
+        //         panelOther->hide();
+        //         panelOther->setMaximumHeight(QWIDGETSIZE_MAX); // Снимаем лимит высоты
+        //     }
 
-            if (mainVerticalSplitter) {
-                int totalH = this->height() > 0 ? this->height() : 800;
-                mainVerticalSplitter->setSizes(QList<int>() << totalH << 0);
-            }
+        //     if (mainVerticalSplitter) {
+        //         int totalH = this->height() > 0 ? this->height() : 800;
+        //         mainVerticalSplitter->setSizes(QList<int>() << totalH << 0);
+        //     }
 
-            // 4. Скрываем правую панель отладки
-            if (ui->rightDebugPanel) {
-                ui->rightDebugPanel->setVisible(false);
-                ui->rightDebugPanel->hide();
-            }
+        //     // 4. Скрываем правую панель отладки
+        //     if (ui->rightDebugPanel) {
+        //         ui->rightDebugPanel->setVisible(false);
+        //         ui->rightDebugPanel->hide();
+        //     }
 
-            if (ui->statusbar) {
-                ui->statusbar->showMessage("Сессия отладки прервана.", 3000);
-            }
+        //     if (ui->statusbar) {
+        //         ui->statusbar->showMessage("Сессия отладки прервана.", 3000);
+        //     }
 
-            this->sendSystemNotification("Debug", "Сессия отладки прервана.");
-        }
+        //     this->sendSystemNotification("Debug", "Сессия отладки прервана.");
+        // }
 
-        if (ui && ui->centralwidget && ui->centralwidget->layout()) {
-            ui->centralwidget->layout()->invalidate();
-            ui->centralwidget->layout()->activate();
-        }
-        this->update();
+        // if (ui && ui->centralwidget && ui->centralwidget->layout()) {
+        //     ui->centralwidget->layout()->invalidate();
+        //     ui->centralwidget->layout()->activate();
+        // }
+        // this->update();
     });
 
     // =========================================================================
@@ -5770,17 +5828,6 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // =========================================================================
     // ЖЕСТКИЙ ФИКС ГЕОМЕТРИИ ОКНА ПОД ВАЙЛАНД (ОБХОД СДВИГА ПОД ПАНЕЛЬ ЗАДАЧ)
     // =========================================================================
-    QScreen *primaryScreen = QGuiApplication::primaryScreen();
-    if (primaryScreen) {
-        // Метод availableGeometry() возвращает экран МИНУС высота панели задач KDE!
-        QRect availableRect = primaryScreen->availableGeometry();
-
-        // Принудительно устанавливаем окно строго в границы доступной зоны
-        this->setGeometry(availableRect);
-
-        // Запрещаем окну быть выше, чем свободное пространство экрана
-        this->setMaximumHeight(availableRect.height());
-    }
 
     // 1. Принудительно отключаем встроенные системные отступы стилей ОС
     this->setStyle(QStyleFactory::create("Fusion"));
@@ -5799,6 +5846,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         // Говорим менеджеру Qt, что стек может сжиматься и расширяться,
         // но его идеальный размер (sizeHint) больше не влияет на высоту главного окна!
         ui->centralStackedWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+        ui->centralStackedWidget->setMinimumHeight(0);
+        ui->centralStackedWidget->setMaximumHeight(QWIDGETSIZE_MAX);
 
         // Принудительно отключаем влияние неактивных страниц
         for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
@@ -6188,7 +6237,109 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     this->setupDebugInterface();
     createMenus();
     resetFileControlsToDefault();
+    setupStatusBarWidgets();
+    this->showMaximized();
 
+    connect(this->windowHandle(), &QWindow::heightChanged, this, [](int arg){
+        qWarning() << "!!! ВЫСОТА ОКНА ИЗМЕНИЛАСЬ НА:" << arg;
+    });
+    connect(this->windowHandle(), &QWindow::yChanged, this, [](int arg){
+        qWarning() << "!!! ОКНО СДВИНУЛОСЬ ПО Y НА:" << arg;
+    });
+
+    connect(m_statusErrorBtn, &QPushButton::clicked, this, [this]() {
+        if (!panelOther || !mainVerticalSplitter) return;
+
+        // Ищем внутренние контейнеры внутри panelOther
+        QWidget *problemsContainer = panelOther->findChild<QWidget*>("problemsContainer");
+        QWidget *menuSwitcherStack = panelOther->findChild<QWidget*>("menuSwitcherStack");
+        QWidget *stackedWidget     = panelOther->findChild<QWidget*>("stackedWidget");
+
+        // Проверяем: если панель открыта И именно проблемы сейчас отображаются — сворачиваем панель (Toggle)
+        bool isProblemsAlreadyOpen = panelOther->isVisible() &&
+                                     problemsContainer &&
+                                     problemsContainer->isVisible();
+
+        if (isProblemsAlreadyOpen) {
+            // 1. Полностью сворачиваем нижнюю панель
+            panelOther->setVisible(false);
+            int totalH = mainVerticalSplitter->height();
+            mainVerticalSplitter->setSizes({totalH, 0});
+        } else {
+            // 2. Настраиваем режим отображения: ТОЛЬКО problemsContainer
+            if (menuSwitcherStack) {
+                menuSwitcherStack->setVisible(false);
+            }
+            if (stackedWidget) {
+                stackedWidget->setVisible(false);
+            }
+            if (problemsContainer) {
+                problemsContainer->setVisible(true);
+            }
+
+            // Показываем саму родительскую панель
+            panelOther->setVisible(true);
+
+            // 3. Выставляем комфортную высоту панели ошибок (200 px)
+            int totalH = mainVerticalSplitter->height();
+            int panelH = 200; // Высота таблицы ошибок
+            int editorH = qMax(150, totalH - panelH);
+
+            mainVerticalSplitter->setSizes({editorH, panelH});
+        }
+    });
+
+}
+
+void Neuro_programm::updateSplitButtonActivity()
+{
+    if (!ui->fileComboBox || !this->btnSplitScreen) return;
+
+    // 1. Проверяем наличие открытых файлов в центральном стеке
+    int openedFileCount = 0;
+    int placeholderIndex = this->property("placeholderIndex").toInt();
+    if (ui->centralStackedWidget) {
+        for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
+            // Исключаем сервисные экраны (0, 1) и заглушку шорткатов
+            if (i != 0 && i != 1 && i != placeholderIndex) {
+                QWidget *w = ui->centralStackedWidget->widget(i);
+                if (w && !w->objectName().isEmpty()) {
+                    openedFileCount++;
+                }
+            }
+        }
+    }
+
+    // 2. Получаем имя активного файла и убираем возможные пробелы и звёздочку модификации '*'
+    QString currentText = ui->fileComboBox->currentText().trimmed();
+    if (currentText.endsWith(QLatin1Char('*'))) {
+        currentText.chop(1);
+        currentText = currentText.trimmed();
+    }
+
+    if (currentText.isEmpty() || currentText == QStringLiteral("<нет документа>")) {
+        this->btnSplitScreen->setEnabled(false);
+        return;
+    }
+
+    // 3. Регулярка для текстовых скриптов (поддерживает звёздочку и спецсимволы в конце)
+    static QRegularExpression textFileRegex(
+        QStringLiteral("\\.(py|json|yaml|yml|md|txt)(\\*|\\s|\\)|$|\\?)"),
+        QRegularExpression::CaseInsensitiveOption
+    );
+
+    bool isTextFile = textFileRegex.match(currentText).hasMatch();
+
+    // 4. Кнопка активна ТОЛЬКО если это текстовый файл И открыто не менее двух файлов
+    bool canSplit = isTextFile && (openedFileCount >= 2);
+
+    this->btnSplitScreen->setEnabled(canSplit);
+
+    // Если условия нарушены, а сплит был открыт — схлопываем
+    if (!canSplit && this->btnSplitScreen->isChecked()) {
+        this->btnSplitScreen->setChecked(false);
+        this->btnSplitScreen->clicked(false);
+    }
 }
 
 Neuro_programm::~Neuro_programm()
@@ -6840,15 +6991,27 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
     this->setIDEInStartMode(false);
     QWidget *newPage = new QWidget(ui->centralStackedWidget);
     newPage->setObjectName(filePath);
+    newPage->setMinimumSize(0, 0);
+    newPage->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+
     QVBoxLayout *layout = new QVBoxLayout(newPage);
     layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
     CodeEditor *editor = nullptr;
     MinimapArea *minimap = nullptr;
     QWidget *editorContainer = CodeEditor::createEditorWithMinimap(newPage, editor, minimap);
-
     if (layout && editorContainer) {
-        editorContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+        editorContainer->setMinimumSize(0, 0);
+        editorContainer->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
         layout->addWidget(editorContainer);
+    }
+
+    if (editor) {
+        editor->setMinimumSize(0, 0);
+    }
+    if (minimap) {
+        minimap->setMinimumSize(0, 0);
     }
 
     if (editor) {
@@ -6861,6 +7024,9 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         codeFont.setFixedPitch(true);
         editor->setFont(codeFont);
 
+        PythonHighlighter *highlighter = new PythonHighlighter(editor->document());
+        editor->setProperty("jedi_highlighter", QVariant::fromValue(highlighter));
+
         // Отключаем старые коннекты
         disconnect(editor, nullptr, this, nullptr);
 
@@ -6872,6 +7038,10 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
 
         editor->setPlainText(fileContent);
 
+            // Принудительно запускаем переразбор стилей подсветки
+            if (highlighter) {
+                highlighter->rehighlight();
+            }
         // 2. ГАРАНТИЯ ЧИСТОГО СТАРТА: сбрасываем признак модификации документа в false!
         if (editor->document()) {
             editor->document()->setModified(false);
@@ -6881,7 +7051,7 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
 
         // 3. Подключаем стандартные слоты
         connect(editor, &CodeEditor::textChanged, this, &Neuro_programm::onCurrentFileTextChanged);
-        this->updateFunctionNavigator(editor);
+        //this->updateFunctionNavigator(editor);
         connect(editor, &CodeEditor::cursorPositionChanged, this, &Neuro_programm::updateCursorPositionIndicator);
 
         // 4. ПОДПИСКА НА РЕАЛЬНОЕ ИЗМЕНЕНИЕ:
@@ -6898,8 +7068,16 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
     }
 
     // ДОБАВЛЯЕМ СТРАНИЦУ В ЦЕНТРАЛЬНЫЙ СТЭК
-    int newPageIndex = ui->centralStackedWidget->addWidget(newPage);
-    ui->centralStackedWidget->setCurrentIndex(newPageIndex);
+        int newPageIndex = ui->centralStackedWidget->addWidget(newPage);
+        ui->centralStackedWidget->setCurrentIndex(newPageIndex);
+
+        // Снимаем жесткие ограничения по высоте, чтобы окно не центрировалось с зазорами
+        this->setMaximumHeight(QWIDGETSIZE_MAX);
+
+        // Насильно привязываем окно к полезной области экрана через нативный Maximized
+        if (!this->isMaximized()) {
+            this->showMaximized();
+        }
 
     // 5. Регистрируем в комбобоксе СТРОГО БЕЗ ЗВЁЗДОЧКИ
     if (ui->fileComboBox) {
@@ -6942,7 +7120,6 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
     this->updateCursorPositionIndicator();
     if (editor) {
         editor->setFocus();
-        // Принудительно вызываем внутренний метод редактора
         editor->sendLspDidOpen();
     }
 
@@ -6958,7 +7135,7 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         ui->leftVerticalSplitter->setSizes(QList<int>({ui->leftVerticalSplitter->height() - 180, 180}));
     }
 
-    this->applyGlobalFonts();
+    //this->applyGlobalFonts();
 
     // 7. Сбрасываем флаг окна и принудительно обновляем заголовок как чистый
     // 7. Сбрасываем флаг окна и принудительно обновляем заголовок как чистый
@@ -6976,6 +7153,8 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
     if (this->sessionTable != nullptr) {
         this->sessionTable->setProjectPath(this->currentOpenProjectPath);
     }
+
+    updateSplitButtonActivity();
 }
 
 void Neuro_programm::onCloseCurrentFileClicked()
@@ -7159,6 +7338,8 @@ void Neuro_programm::onCloseCurrentFileClicked()
             }
         }
     }
+
+    updateSplitButtonActivity();
 }
 
 void Neuro_programm::onOpenFileListItemDoubleClicked(QListWidgetItem *item)
@@ -8507,6 +8688,7 @@ void Neuro_programm::initLspServer()
 {
     // Если процесс уже запущен, не переинициализируем его
     if (lspProcess && lspProcess->state() == QProcess::Running) return;
+
     if (!lspProcess) {
         lspProcess = new QProcess(this);
     }
@@ -8515,8 +8697,8 @@ void Neuro_programm::initLspServer()
     // ШАГ 1: НАСТРОЙКА ОКРУЖЕНИЯ OS (БОРЬБА С БУФЕРИЗАЦИЕЙ В LINUX)
     // =========================================================================
     QProcessEnvironment env = (this->envManager)
-            ? this->envManager->getIsolatedEnvironment()
-            : QProcessEnvironment::systemEnvironment();
+        ? this->envManager->getIsolatedEnvironment()
+        : QProcessEnvironment::systemEnvironment();
 
     // Отключаем буферизацию Python внутри Pylsp, заставляя его отвечать мгновенно
     env.insert("PYTHONUNBUFFERED", "1");
@@ -8524,35 +8706,30 @@ void Neuro_programm::initLspServer()
     lspProcess->setProcessEnvironment(env);
 
     // =========================================================================
-    // ШАГ 2: АСИНХРОННЫЕ СИГНАЛ-СЛОТЫ ДЛЯ МОНИТОРИНГА И СЧИТЫВАНИЯ
+    // ШАГ 2: АСИНХРОННЫЕ СИГНАЛ-СЛОТЫ
     // =========================================================================
-    // Перехватчик стандартного вывода (Ответы сервера)
-    connect(lspProcess, &QProcess::readyReadStandardOutput, this, [this]() {
-        QByteArray peekData = lspProcess->peek(lspProcess->bytesAvailable());
-        std::cerr << " [LSP СЫРОЙ JSON ВЫВОД (PEEK)]:\n" <<
-                     QString::fromUtf8(peekData).toStdString() << std::endl;
-        std::cerr.flush();
-        this->readLspResponse();
-    });
+    // Передаем стандартный вывод напрямую в наш рабочий диспетчер пакетов:
+    connect(lspProcess, &QProcess::readyReadStandardOutput, this, &Neuro_programm::readLspResponse);
 
-    // ИСПРАВЛЕНО: Безопасный Си-формат вывода логов ошибок во избежание сбоя компилятора GCC
+    // Логирование stderr
     connect(lspProcess, &QProcess::readyReadStandardError, this, [this]() {
         QByteArray lspErrors = lspProcess->readAllStandardError();
         if (!lspErrors.isEmpty()) {
-            // Принудительно приводим к const char* через метод data()
             fprintf(stderr, "\n[PYLSP ВНУТРЕННИЙ ЛОГ ОШИБОК]: %s\n", lspErrors.data());
             fflush(stderr);
         }
     });
 
-    // Мониторинг непредвиденного падения процесса
-    connect(lspProcess, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [](int exitCode, QProcess::ExitStatus exitStatus) {
-        std::cerr << " [LSP СТАТУС] Сервер Pylsp завершил работу. Код выхода: " << exitCode << " Статус: " << exitStatus << std::endl;
+    // Мониторинг завершения
+    connect(lspProcess, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [](int exitCode, QProcess::ExitStatus exitStatus) {
+        std::cerr << " [LSP СТАТУС] Сервер Pylsp завершил работу. Код: " << exitCode
+                  << " Статус: " << exitStatus << std::endl;
         std::flush(std::cerr);
     });
 
     // =========================================================================
-    // ШАГ 3: ЗАПУСК ПРЯМОГО БИНАРНИКА СЕРВЕРА С ПРИВЯЗКОЙ К ВНЕШНЕМУ VENV
+    // ШАГ 3: ЗАПУСК ПРЯМОГО БИНАРНИКА СЕРВЕРА
     // =========================================================================
     QString localLspBinary;
     if (this->envManager && !this->envManager->currentPythonPath().isEmpty() && QFile::exists(this->envManager->currentPythonPath()))
@@ -8565,7 +8742,7 @@ void Neuro_programm::initLspServer()
     {
         localLspBinary = "/home/elf/venv/bin/python";
         this->venvPythonBinary = localLspBinary;
-        qDebug() << "[LSP_INIT FALLBACK] Менеджер занят, подключаю внешний venv напрямую:" << localLspBinary;
+        qDebug() << "[LSP_INIT FALLBACK] Менеджер занят, подключаю внешний venv напрямую: " << localLspBinary;
     }
     else
     {
@@ -8573,40 +8750,27 @@ void Neuro_programm::initLspServer()
         if (this->venvPythonBinary.isEmpty()) {
             this->venvPythonBinary = localLspBinary;
         }
-        qWarning() << "[LSP_INIT WARN] Внешний venv не обнаружен на диске! Сброс на систему:" << localLspBinary;
+        qWarning() << "[LSP_INIT WARN] Внешний venv не обнаружен на диске! Сброс на систему: " << localLspBinary;
     }
 
-    // Возвращаем аргументы запуска модуля pylsp
     QStringList lspArgs;
     lspArgs << "-m" << "pylsp";
     std::cerr << " [LSP СИСТЕМНЫЙ СТАРТ] Запускаю python-lsp-server внутри venv..." << std::endl;
     std::cerr.flush();
 
-    // Отложенная UX-регистрация восстановленных файлов при старте
-    connect(lspProcess, &QProcess::started, this, [this]() {
-        qDebug() << ">>> [LSP ГОТОВ] Сервер Pylsp успешно запущен системой!";
-        if (!this->m_pendingAutoloadFile.isEmpty()) {
-            QWidget *currentPage = ui->centralStackedWidget->currentWidget();
-            if (currentPage) {
-                CodeEditor *currentEditor = currentPage->findChild<CodeEditor*>();
-                if (currentEditor && currentEditor->objectName() == this->m_pendingAutoloadFile) {
-                    currentEditor->sendLspDidOpen();
-                    this->updateFunctionNavigator(currentEditor);
-                }
-            }
-        }
-    });
-
-    // Запускаем процесс асинхронно в изолированной среде
+    // Запускаем процесс
     lspProcess->start(localLspBinary, lspArgs);
-    if (!lspProcess->waitForStarted(1500)) {
-        std::cerr << " [КРИТИЧЕСКАЯ ОШИБКА] Не удалось запустить процесс LSP сервера по пути: " << localLspBinary.toStdString() << std::endl;
+    if (!lspProcess->waitForStarted(2000)) {
+        std::cerr << " [КРИТИЧЕСКАЯ ОШИБКА] Не удалось запустить процесс LSP сервера по пути: "
+                  << localLspBinary.toStdString() << std::endl;
         std::cerr.flush();
-        return;
+        return; // Здесь выход оправдан, так как сервер физически не запустился
     }
 
+    qDebug() << ">>> [LSP ГОТОВ] Сервер Pylsp успешно запущен системой!";
+
     // =========================================================================
-    // ШАГ 4: ФОРМИРОВАНИЕ ПАКЕТА ИНИЦИАЛИЗАЦИИ ДЛЯ PYLSP (С СИНХРОНИЗАЦИЕЙ JEDI)
+    // ШАГ 4: ФОРМИРОВАНИЕ ПАКЕТА ИНИЦИАЛИЗАЦИИ ДЛЯ PYLSP (ТЕПЕРЬ ВЫПОЛНЯЕТСЯ!)
     // =========================================================================
     QJsonObject rootObj;
     rootObj["jsonrpc"] = "2.0";
@@ -8627,11 +8791,11 @@ void Neuro_programm::initLspServer()
     QJsonObject capabilities;
     QJsonObject textDocumentCaps;
     textDocumentCaps["synchronization"] = QJsonObject{
-    {"dynamicRegistration", false},
-    {"willSave", false},
-    {"willSaveWaitUntil", false},
-    {"didSave", true}
-            };
+        {"dynamicRegistration", false},
+        {"willSave", false},
+        {"willSaveWaitUntil", false},
+        {"didSave", true}
+    };
 
     QJsonObject codeActionCaps;
     codeActionCaps["dynamicRegistration"] = false;
@@ -8648,31 +8812,23 @@ void Neuro_programm::initLspServer()
     contentFormats.append("plaintext");
     hoverCaps["contentFormat"] = contentFormats;
     textDocumentCaps["hover"] = hoverCaps;
+
     capabilities["textDocument"] = textDocumentCaps;
     params["capabilities"] = capabilities;
 
-    // =====================================================================
-    // ИСПРАВЛЕНА СТРУКТУРА НАСТРОЕК: ПЕРЕНПРАВЛЯЕМ КЛЮЧИ СТРОГО ПО КАНOНУ PYLSP
-    // =====================================================================
     QJsonObject settings;
     QJsonObject pylsp;
     QJsonObject plugins;
 
-    // Настройка плагина плавающего разборщика Jedi внутри Pylsp
     QJsonObject jedi;
     jedi["enabled"] = true;
-
-    // Передаем путь к бинарнику python, чтобы подтянулись все библиотеки PyTorch!
     jedi["environment"] = localLspBinary;
     jedi["max_function_parses"] = 150;
-
     QJsonArray extraPaths;
     if (!currentOpenProjectPath.isEmpty()) extraPaths.append(currentOpenProjectPath);
     jedi["extra_paths"] = extraPaths;
-
     plugins["jedi"] = jedi;
 
-    // Настройка остальных встроенных плагинов pylsp
     QJsonObject pyflakes;
     pyflakes["enabled"] = true;
     plugins["pyflakes"] = pyflakes;
@@ -8690,21 +8846,18 @@ void Neuro_programm::initLspServer()
     plugins["rope"] = rope;
 
     QJsonObject pycodestyle;
-    pycodestyle["enabled"] = false; // Выключаем спам предупреждений PEP8 для экономии ОЗУ
+    pycodestyle["enabled"] = true; // Рекомендуется включить, чтобы Pylsp находил синтаксические предупреждения PEP8
     plugins["pycodestyle"] = pycodestyle;
 
     pylsp["plugins"] = plugins;
     settings["pylsp"] = pylsp;
     params["settings"] = settings;
-    // =====================================================================
 
-    // Передаем пустые initializationOptions, так как все настройки ушли в settings
     QJsonObject initializationOptions;
     params["initializationOptions"] = initializationOptions;
-
     rootObj["params"] = params;
 
-    // Маркируем пакет по стандарту LSP (Content-Length) и отправляем в пайп
+    // Отправляем пакет initialize на сервер
     QByteArray jsonData = QJsonDocument(rootObj).toJson(QJsonDocument::Compact);
     QByteArray headerData = QString("Content-Length: %1\r\n\r\n").arg(jsonData.size()).toUtf8();
     lspProcess->write(headerData + jsonData);
@@ -8713,17 +8866,15 @@ void Neuro_programm::initLspServer()
     std::cerr << " [LSP КЛИЕНТ] Стартовый пакет 'initialize' успешно отправлен на Pylsp." << std::endl;
     std::cerr.flush();
 
-    // Отложенная отправка пакета didOpen (Остается без изменений)
-    if (!this->m_pendingAutoloadFile.isEmpty() && QFile::exists(this->m_pendingAutoloadFile))
-    {
-        QFile autoFile(this->m_pendingAutoloadFile);
-        if (autoFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            QString autoContent = QString::fromUtf8(autoFile.readAll());
-            autoFile.close();
-            this->sendLspDidOpenForFile(this->m_pendingAutoloadFile, autoContent);
-        }
-        this->m_pendingAutoloadFile.clear();
-    }
+    // Отправляем нотификацию 'initialized' (требуется стандартом LSP после initialize)
+    QJsonObject initNotify;
+    initNotify["jsonrpc"] = "2.0";
+    initNotify["method"] = "initialized";
+    initNotify["params"] = QJsonObject();
+    QByteArray notifyJson = QJsonDocument(initNotify).toJson(QJsonDocument::Compact);
+    QByteArray notifyHeader = QString("Content-Length: %1\r\n\r\n").arg(notifyJson.size()).toUtf8();
+    lspProcess->write(notifyHeader + notifyJson);
+    lspProcess->waitForBytesWritten(500);
 }
 
 void Neuro_programm::sendLspRequest(const QString &method, const QJsonObject &params, int id)
@@ -8764,16 +8915,67 @@ void Neuro_programm::sendLspRequest(const QString &method, const QJsonObject &pa
     lspProcess->waitForBytesWritten(5);
 }
 
+// void Neuro_programm::sendLspDidOpenForFile(const QString &filePath, const QString &fileContent)
+// {
+//     if (!lspProcess || lspProcess->state() != QProcess::Running || filePath.isEmpty()) return;
+
+//     QString uri = QUrl::fromLocalFile(filePath).toString();
+
+//     // Хранилище открытых файлов (QSet<QString> m_openedLspFiles в заголовочном файле)
+//     if (!m_openedLspFiles.contains(filePath)) {
+//         // === 1. ПЕРВИЧНОЕ ОТКРЫТИЕ (didOpen) ===
+//         m_openedLspFiles.insert(filePath);
+
+//         QJsonObject textDocument;
+//         textDocument["uri"] = uri;
+//         textDocument["languageId"] = "python";
+//         textDocument["version"] = 1;
+//         textDocument["text"] = fileContent;
+
+//         QJsonObject params;
+//         params["textDocument"] = textDocument;
+
+//         this->sendLspRequest("textDocument/didOpen", params);
+
+//         std::clog << "[LSP] Первичное открытие через didOpen: " << uri.toStdString() << std::endl;
+//     } else {
+//         // === 2. ПОВТОРНЫЙ ВХОД В ФАЙЛ (didChange для мгновенной перепроверки) ===
+//         QJsonObject docIdentifier;
+//         docIdentifier["uri"] = uri;
+//         docIdentifier["version"] = 2; // Увеличиваем ревизию
+
+//         QJsonObject changeEvent;
+//         changeEvent["text"] = fileContent; // Полная синхронизация содержимого
+
+//         QJsonArray contentChanges;
+//         contentChanges.append(changeEvent);
+
+//         QJsonObject params;
+//         params["textDocument"] = docIdentifier;
+//         params["contentChanges"] = contentChanges;
+
+//         this->sendLspRequest("textDocument/didChange", params);
+
+//         std::clog << "[LSP] Повторный вход / обновление через didChange: " << uri.toStdString() << std::endl;
+//     }
+
+//     std::clog.flush();
+// }
+
 void Neuro_programm::sendLspDidOpenForFile(const QString &filePath, const QString &fileContent)
 {
-    if (!lspProcess || lspProcess->state() != QProcess::Running || filePath.isEmpty()) return;
+    if (!lspProcess || lspProcess->state() != QProcess::Running || filePath.isEmpty())
+        return;
+
+    // Локальное статическое хранилище версий файлов для текущего процесса
+    static QMap<QString, int> fileLspVersions;
 
     QString uri = QUrl::fromLocalFile(filePath).toString();
 
-    // Хранилище открытых файлов (QSet<QString> m_openedLspFiles в заголовочном файле)
     if (!m_openedLspFiles.contains(filePath)) {
-        // === 1. ПЕРВИЧНОЕ ОТКРЫТИЕ (didOpen) ===
+        // === ПЕРВИЧНОЕ ОТКРЫТИЕ (didOpen) ===
         m_openedLspFiles.insert(filePath);
+        fileLspVersions[filePath] = 1;
 
         QJsonObject textDocument;
         textDocument["uri"] = uri;
@@ -8784,17 +8986,19 @@ void Neuro_programm::sendLspDidOpenForFile(const QString &filePath, const QStrin
         QJsonObject params;
         params["textDocument"] = textDocument;
 
-        this->sendLspRequest("textDocument/didOpen", params);
+        this->sendLspNotification("textDocument/didOpen", params);
 
         std::clog << "[LSP] Первичное открытие через didOpen: " << uri.toStdString() << std::endl;
     } else {
-        // === 2. ПОВТОРНЫЙ ВХОД В ФАЙЛ (didChange для мгновенной перепроверки) ===
+        // === ПОВТОРНАЯ СИНХРОНИЗАЦИЯ (didChange) ===
+        int nextVersion = ++fileLspVersions[filePath];
+
         QJsonObject docIdentifier;
         docIdentifier["uri"] = uri;
-        docIdentifier["version"] = 2; // Увеличиваем ревизию
+        docIdentifier["version"] = nextVersion;
 
         QJsonObject changeEvent;
-        changeEvent["text"] = fileContent; // Полная синхронизация содержимого
+        changeEvent["text"] = fileContent;
 
         QJsonArray contentChanges;
         contentChanges.append(changeEvent);
@@ -8803,54 +9007,88 @@ void Neuro_programm::sendLspDidOpenForFile(const QString &filePath, const QStrin
         params["textDocument"] = docIdentifier;
         params["contentChanges"] = contentChanges;
 
-        this->sendLspRequest("textDocument/didChange", params);
+        this->sendLspNotification("textDocument/didChange", params);
 
-        std::clog << "[LSP] Повторный вход / обновление через didChange: " << uri.toStdString() << std::endl;
+        std::clog << "[LSP] Обновление через didChange (v" << nextVersion << "): "
+                  << uri.toStdString() << std::endl;
     }
 
     std::clog.flush();
 }
 
+void Neuro_programm::sendLspNotification(const QString &method, const QJsonObject &params)
+{
+    if (!lspProcess || lspProcess->state() != QProcess::Running) return;
+
+    QJsonObject json;
+    json["jsonrpc"] = "2.0";
+    json["method"] = method;
+    json["params"] = params;
+
+    QByteArray content = QJsonDocument(json).toJson(QJsonDocument::Compact);
+    QByteArray header = QString("Content-Length: %1\r\n\r\n").arg(content.size()).toUtf8();
+
+    lspProcess->write(header);
+    lspProcess->write(content);
+}
+
 void Neuro_programm::readLspResponse()
 {
     if (!lspProcess) return;
+
     QByteArray rawData = lspProcess->readAllStandardOutput();
     if (rawData.isEmpty()) return;
 
     static QByteArray lspBuffer;
     lspBuffer.append(rawData);
 
-    while (true) {
-        // 1. Приводим к нижнему регистру для поиска заголовка без учета регистра
+    qDebug() << ">>> [LSP ПОЛУЧЕН ОТВЕТ]:" << rawData.size() << "байт. Всего в буфере:" << lspBuffer.size();
+
+    while (!lspBuffer.isEmpty()) {
+        // 1. Ищем начало заголовка Content-Length
         QByteArray lowerBuffer = lspBuffer.toLower();
         int headerIndex = lowerBuffer.indexOf("content-length:");
+
         if (headerIndex == -1) {
-            // Если заголовка нет, а буфер разрастается мусором — страхуемся
+            // Если заголовка нет вообще, но буфер разросся мусором — очищаем
             if (lspBuffer.size() > 65536) {
                 lspBuffer.clear();
             }
-            break;
+            break; // Ждем новых данных с заголовком
         }
 
-        // 2. Ищем конец заголовков (\r\n\r\n или \n\n)
-        int headerEndIndex = lspBuffer.indexOf("\r\n\r\n", headerIndex);
+        // Если перед Content-Length скопился мусор от прошлых пакетов — срезаем его
+        if (headerIndex > 0) {
+            lspBuffer.remove(0, headerIndex);
+            lowerBuffer.remove(0, headerIndex);
+            headerIndex = 0;
+        }
+
+        // 2. Ищем границу конца заголовка
+        int headerEndIndex = lspBuffer.indexOf("\r\n\r\n");
         int delimiterLength = 4;
         if (headerEndIndex == -1) {
-            headerEndIndex = lspBuffer.indexOf("\n\n", headerIndex);
+            headerEndIndex = lspBuffer.indexOf("\n\n");
             delimiterLength = 2;
             if (headerEndIndex == -1) {
-                // Заголовок еще не долетел целиком по сокету
+                // Заголовок еще не долетел целиком
                 break;
             }
         }
 
-        // 3. Вычисляем длину тела JSON
-        int valStart = headerIndex + 15; // длина "content-length:"
-        QByteArray lengthStr = lspBuffer.mid(valStart, headerEndIndex - valStart).trimmed();
+        // 3. ИЗВЛЕКАЕМ ТОЛЬКО ЧИСЛО ДЛИНЫ (до первого перевода строки \n)
+        int valStart = 15; // длина "content-length:"
+        int lineEndIndex = lspBuffer.indexOf("\n", valStart);
+        if (lineEndIndex == -1 || lineEndIndex > headerEndIndex) {
+            lineEndIndex = headerEndIndex;
+        }
+
+        QByteArray lengthPart = lspBuffer.mid(valStart, lineEndIndex - valStart).trimmed();
+
         bool ok = false;
-        int expectedLength = lengthStr.toInt(&ok);
+        int expectedLength = lengthPart.toInt(&ok);
         if (!ok || expectedLength <= 0) {
-            // Битая длина заголовка, очищаем поврежденный кусок
+            qWarning() << "!!! [LSP] Сбой разбора длины пакета:" << lengthPart;
             lspBuffer.remove(0, headerEndIndex + delimiterLength);
             continue;
         }
@@ -8858,54 +9096,92 @@ void Neuro_programm::readLspResponse()
         int jsonStartIndex = headerEndIndex + delimiterLength;
         int totalPacketLength = jsonStartIndex + expectedLength;
 
-        // 4. Проверяем, прилетел ли весь пакет целиком
+        // 4. Проверяем, прилетел ли пакет полностью
         if (lspBuffer.size() < totalPacketLength) {
-            // Ждем следующую порцию данных от процесса
+            // Ждем следующую часть пакета
             break;
         }
 
-        // 5. Извлекаем строго тело JSON и безопасно очищаем буфер
+        // 5. Забираем чистый JSON и удаляем пакет из буфера
         QByteArray jsonPayload = lspBuffer.mid(jsonStartIndex, expectedLength);
         lspBuffer.remove(0, totalPacketLength);
 
-        // 6. Парсим гарантированно полный JSON
+        // 6. Парсим JSON
         QJsonParseError parseError;
         QJsonDocument doc = QJsonDocument::fromJson(jsonPayload, &parseError);
         if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
-            qWarning() << "[LSP PARSE ERROR]" << parseError.errorString();
+            qWarning() << "!!! [LSP JSON PARSE ERROR]:" << parseError.errorString()
+                       << "Payload preview:" << jsonPayload.left(120);
             continue;
         }
 
         QJsonObject rootObj = doc.object();
+        QString method = rootObj.value("method").toString();
+        int responseId = rootObj.value("id").toInt(-1);
+
+        qDebug() << ">>> [LSP УСПЕШНО РАЗОБРАН] Method:" << method << "ID:" << responseId;
 
         // =========================================================================
-        // ОБРАБОТКА ДИАГНОСТИКИ (ОШИБКИ И ПРЕДУПРЕЖДЕНИЯ)
+        // ВЕТКА 1: ДИАГНОСТИКА ОШИБОК И ПРЕДУПРЕЖДЕНИЙ (publishDiagnostics)
         // =========================================================================
-        if (rootObj.value("method").toString() == "textDocument/publishDiagnostics") {
+        if (method == "textDocument/publishDiagnostics") {
             QJsonObject params = rootObj.value("params").toObject();
+            QString diagUri = params.value("uri").toString();
             QJsonArray diagnostics = params.value("diagnostics").toArray();
-            Neuro_programm::globalLspErrors.clear();
-            QList<QTextEdit::ExtraSelection> newSelections;
-            CodeEditor* activeEditor = nullptr;
 
+            qDebug() << ">>> [LSP publishDiagnostics] URI:" << diagUri << "Ошибок:" << diagnostics.size();
+
+            // Ищем активный редактор в текущей вкладке
+            CodeEditor *activeEditor = nullptr;
             if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
                 activeEditor = ui->centralStackedWidget->currentWidget()->findChild<CodeEditor*>();
+                if (!activeEditor) {
+                    activeEditor = qobject_cast<CodeEditor*>(ui->centralStackedWidget->currentWidget());
+                }
             }
+
+            if (!activeEditor || !activeEditor->document()) {
+                continue;
+            }
+
+            // Проверяем совпадение открытого файла с файлом в пакете диагностики
+            QString diagFilePath = QUrl(diagUri).toLocalFile();
+            QString editorFilePath = activeEditor->currentFilePath;
+
+            if (!diagFilePath.isEmpty() && !editorFilePath.isEmpty()) {
+                QFileInfo fiDiag(diagFilePath);
+                QFileInfo fiEditor(editorFilePath);
+                if (fiDiag.canonicalFilePath() != fiEditor.canonicalFilePath()) {
+                    continue;
+                }
+            }
+
+            // Очищаем глобальные списки перед заполнением
+            Neuro_programm::globalLspErrors.clear();
+            QList<QTextEdit::ExtraSelection> newSelections;
+            std::vector<DiagnosticIssue> overlayIssues;
+            int maxDocLength = activeEditor->document()->characterCount();
 
             for (int i = 0; i < diagnostics.size(); ++i) {
                 QJsonObject diagObj = diagnostics[i].toObject();
-                int severity = diagObj.value("severity").toInt();
+                int severity = diagObj.value("severity").toInt(1);
                 QJsonObject range = diagObj.value("range").toObject();
                 QJsonObject start = range.value("start").toObject();
-                QJsonObject end = range.value("end").toObject();
+                QJsonObject end   = range.value("end").toObject();
 
+                int startLine = start.value("line").toInt();
+                int startChar = start.value("character").toInt();
+                int endChar   = end.value("character").toInt();
+                QString message = diagObj.value("message").toString();
+
+                // 1. Кэш для ToolTip
                 Neuro_programm::LspErrorData errorBlock;
-                errorBlock.severity = severity;
-                errorBlock.line = start.value("line").toInt();
-                errorBlock.startChar = start.value("character").toInt();
-                errorBlock.endChar = end.value("character").toInt();
-                errorBlock.isError = (severity == 1);
-                errorBlock.message = diagObj.value("message").toString();
+                errorBlock.severity  = severity;
+                errorBlock.line      = startLine;
+                errorBlock.startChar = startChar;
+                errorBlock.endChar   = endChar;
+                errorBlock.isError   = (severity == 1);
+                errorBlock.message   = message;
 
                 QJsonValue codeVal = diagObj.value("code");
                 if (codeVal.isString()) errorBlock.code = codeVal.toString();
@@ -8913,74 +9189,110 @@ void Neuro_programm::readLspResponse()
                 else errorBlock.code = diagObj.value("code").toVariant().toString();
 
                 Neuro_programm::globalLspErrors.append(errorBlock);
-            }
 
-            if (activeEditor && activeEditor->document()) {
-                int maxDocLength = activeEditor->document()->characterCount();
-                for (const auto& errorBlock : std::as_const(Neuro_programm::globalLspErrors)) {
-                    QTextCursor cursor(activeEditor->document());
-                    QTextBlock block = activeEditor->document()->findBlockByLineNumber(errorBlock.line);
-                    if (block.isValid()) {
-                        int startPos = block.position() + errorBlock.startChar;
-                        int endPos = block.position() + (errorBlock.endChar <= errorBlock.startChar ? errorBlock.startChar + 1 : errorBlock.endChar);
-                        if (startPos >= 0 && startPos < maxDocLength && endPos >= 0 && endPos <= maxDocLength) {
-                            QTextEdit::ExtraSelection selection;
+                // 2. Вектор для ErrorOverlayWidget
+                DiagnosticIssue issue;
+                issue.line    = startLine;
+                issue.column  = startChar;
+                issue.message = message;
+                issue.isError = (severity == 1);
+                overlayIssues.push_back(issue);
 
-                            QColor waveColor;
-                            switch (errorBlock.severity) {
-                            case 1: waveColor = QColor(224, 62, 62); break;
-                            case 2: waveColor = QColor(235, 145, 15); break;
-                            case 3: waveColor = QColor(50, 130, 220); break;
+                // 3. Формирование волнистых подчеркиваний
+                QTextBlock block = activeEditor->document()->findBlockByLineNumber(startLine);
+                if (block.isValid()) {
+                    int blockStart = block.position();
+                    int blockLen   = block.length();
+                    int startPos   = blockStart + startChar;
+                    int endPos     = blockStart + endChar;
+
+                    if (endPos <= startPos) {
+                        endPos = startPos + 1;
+                    }
+                    if (endPos > blockStart + blockLen && blockLen > 1) {
+                        endPos = blockStart + blockLen - 1;
+                    }
+                    if (startPos >= endPos && blockLen > 1) {
+                        startPos = qMax(blockStart, endPos - 1);
+                    }
+
+                    if (startPos >= 0 && startPos < maxDocLength) {
+                        endPos = qBound(startPos + 1, endPos, maxDocLength);
+
+                        QTextEdit::ExtraSelection selection;
+                        QColor waveColor;
+                        switch (severity) {
+                            case 1: waveColor = QColor(224, 62, 62); break;   // Ошибка
+                            case 2: waveColor = QColor(235, 145, 15); break;  // Предупреждение
+                            case 3: waveColor = QColor(50, 130, 220); break;  // Инфо
                             case 4:
                             default: waveColor = QColor(140, 145, 150); break;
-                            }
-
-                            selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-                            selection.format.setUnderlineColor(waveColor);
-                            selection.format.setBackground(Qt::transparent);
-
-                            cursor.setPosition(startPos);
-                            cursor.setPosition(endPos, QTextCursor::KeepAnchor);
-                            selection.cursor = cursor;
-                            newSelections.append(selection);
                         }
+
+                        selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+                        selection.format.setUnderlineColor(waveColor);
+                        selection.format.setToolTip(message);
+                        selection.format.setBackground(Qt::transparent);
+
+                        QTextCursor cursor(activeEditor->document());
+                        cursor.setPosition(startPos);
+                        cursor.setPosition(endPos, QTextCursor::KeepAnchor);
+                        selection.cursor = cursor;
+
+                        newSelections.append(selection);
                     }
-                }
-
-                activeEditor->setLspDiagnostics(newSelections);
-
-                if (activeEditor->document() && activeEditor->viewport()) {
-                    int totalChars = static_cast<int>(activeEditor->document()->characterCount());
-                    activeEditor->document()->markContentsDirty(0, totalChars);
-                    activeEditor->viewport()->repaint();
                 }
             }
 
-            if (ui->centralStackedWidget && this->statusBar()) {
+            // Передаем подсветку в редактор и оверлей
+            activeEditor->setLspDiagnostics(newSelections);
+            activeEditor->setDiagnostics(overlayIssues);
+            if (activeEditor->viewport()) {
+                activeEditor->viewport()->update();
+            }
+
+            // Подсчет ошибок и предупреждений
+            int totalErrors = 0;
+            int totalWarnings = 0;
+            for (const auto &issue : overlayIssues) {
+                if (issue.isError) totalErrors++;
+                else totalWarnings++;
+            }
+
+            // Обновляем кнопку в статусбаре
+            this->updateStatusBarErrors(totalErrors, totalWarnings);
+
+            // Обновляем текст в строке состояния
+            if (this->statusBar()) {
                 this->statusBar()->clearMessage();
                 if (!newSelections.isEmpty()) {
-                    this->statusBar()->showMessage(QString("Jedi: Обнаружено ошибок синтаксиса: %1").arg(newSelections.size()));
+                    this->statusBar()->showMessage(QString("Jedi: Обнаружено проблем в коде: %1").arg(newSelections.size()));
                     this->statusBar()->setStyleSheet("QStatusBar { color: #ff2a2a; font-weight: bold; }");
                 } else {
                     this->statusBar()->showMessage("Jedi: Ошибок в коде не найдено", 3000);
-                    this->statusBar()->setStyleSheet("QStatusBar { color: #00ff00; font-weight: normal; }");
+                    this->statusBar()->setStyleSheet("QStatusBar { color: #00aa00; font-weight: normal; }");
                 }
-                this->statusBar()->repaint();
             }
+
+            // Обновляем таблицу в panelOther
+            this->updateProblemsTable(diagFilePath, diagnostics);
+
             continue;
         }
 
         // =========================================================================
-        // ОБРАБОТКА ПОДСКАЗОК И ДОКУМЕНТАЦИИ (HOVER DOCS)
+        // ВЕТКА 2: ВСПЛЫВАЮЩАЯ ДОКУМЕНТАЦИЯ И ХОВЕР (id: 888)
         // =========================================================================
-        int responseId = rootObj.value("id").toInt(-1);
+       // int responseId = rootObj.value("id").toInt(-1);
         if (responseId == 888 && rootObj.contains("result")) {
             QJsonObject resultObj = rootObj["result"].toObject();
             QString docstringText = "";
+
             if (resultObj.contains("contents")) {
                 QJsonValue contentsVal = resultObj["contents"];
-                if (contentsVal.isString()) docstringText = contentsVal.toString();
-                else if (contentsVal.isObject()) {
+                if (contentsVal.isString()) {
+                    docstringText = contentsVal.toString();
+                } else if (contentsVal.isObject()) {
                     QJsonObject contentsObj = contentsVal.toObject();
                     if (contentsObj.contains("value")) docstringText = contentsObj.value("value").toString();
                     else if (contentsObj.contains("text")) docstringText = contentsObj.value("text").toString();
@@ -8992,15 +9304,16 @@ void Neuro_programm::readLspResponse()
                     }
                 }
             }
+
             docstringText = docstringText.trimmed();
             if (!docstringText.isEmpty()) {
                 CodeEditor* activeEditor = nullptr;
                 if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
                     activeEditor = ui->centralStackedWidget->currentWidget()->findChild<CodeEditor*>();
                 }
+
                 if (activeEditor) {
                     QPoint globalMousePos = activeEditor->property("lastTooltipGlobalPos").toPoint();
-
                     QString signatureBlock = "";
                     QString docBlock = "";
                     QStringList rawLines = docstringText.split('\n');
@@ -9014,7 +9327,7 @@ void Neuro_programm::readLspResponse()
                         }
                         if (line.isEmpty()) continue;
 
-                        if (inCodeBlock || line.startsWith("def ") || line.startsWith("class ") ||
+                        if (inCodeBlock || line.startsWith("def ") || line.startsWith("class") ||
                             (signatureBlock.isEmpty() && line.contains("("))) {
                             signatureBlock += (signatureBlock.isEmpty() ? "" : "<br/>") + line.toHtmlEscaped();
                         } else {
@@ -9040,7 +9353,7 @@ void Neuro_programm::readLspResponse()
                     if (!signatureBlock.isEmpty()) {
                         htmlTooltip += QString(
                             "  <div style='background-color: #F6F8FA; border: 1px solid #D0D7DE; border-radius: 4px; "
-                            "  padding: 5px 8px; font-family: monospace; font-size: 11px; color: #0969DA; margin-bottom: 6px;'>"
+                            "padding: 5px 8px; font-family: monospace; font-size: 11px; color: #0969DA; margin-bottom: 6px;'>"
                             "    %1"
                             "  </div>"
                         ).arg(signatureBlock);
@@ -9053,6 +9366,7 @@ void Neuro_programm::readLspResponse()
                             "  </div>"
                         ).arg(docBlock);
                     }
+
                     htmlTooltip += "</div>";
 
                     QMetaObject::invokeMethod(this, [this, activeEditor, htmlTooltip, globalMousePos]() {
@@ -9088,8 +9402,8 @@ void Neuro_programm::readLspResponse()
                         label->setText(htmlTooltip);
                         label->setWordWrap(true);
                         label->setMaximumWidth(520);
-                        cardLayout->addWidget(label);
 
+                        cardLayout->addWidget(label);
                         rootLayout->addWidget(cardFrame);
 
                         hoverWindow->move(globalMousePos.x() + 18, globalMousePos.y() + 22);
@@ -13161,55 +13475,24 @@ void Neuro_programm::setIDEInStartMode(bool isStartMode)
 
 void Neuro_programm::updateCursorPositionIndicator()
 {
-    // 1. Ищем активный редактор на текущей активной странице стека
+    if (!ui->cursorPosLabel) return;
+
     QWidget *currentPage = ui->centralStackedWidget->currentWidget();
-    if (!currentPage) return;
-
-    CodeEditor *currentEditor = currentPage->findChild<CodeEditor*>();
-
-    // Если редактор не найден или документ пуст (например, закрыли все вкладки), очищаем надпись
-    if (!currentEditor || !currentEditor->document()) {
-        QLabel *topLabel = this->findChild<QLabel*>("cursorPosLabel");
-        if (topLabel) topLabel->setText("");
-        return;
+    CodeEditor *currentEditor = currentPage ? currentPage->findChild<CodeEditor*>() : nullptr;
+    if (!currentEditor) {
+        currentEditor = qobject_cast<CodeEditor*>(currentPage);
     }
 
-    // 2. Безопасно считываем позицию каретки текстового поля
-    QTextCursor cursor = currentEditor->textCursor();
-    int line = cursor.blockNumber() + 1;
-    int col = cursor.columnNumber() + 1;
-
-    // Формируем красивую эталонную строчку координат в стиле JetBrains
-    QString posText = QString("Строка %1, Столбец %2").arg(line).arg(col);
-
-    // =========================================================================
-    // СИНХРОНИЗАЦИЯ С ВЕРХНИМ КРАЕМ: ЖЕСТКИЙ ПОИСК ПО OBJECTNAME "cursorPosLabel"
-    // =========================================================================
-    // Ищем виджет по его точному аппаратному имени в иерархии окна
-    QLabel *topLabel = this->findChild<QLabel*>("cursorPosLabel");
-
-    if (topLabel) {
-        topLabel->setText(posText); // Вливаем координаты!
-
-        // Накатываем премиальный серый цвет текста и шрифты ИИ-Студии
-        topLabel->setStyleSheet(
-                    "color: #898f94; "
-                    "font-family: 'JetBrains Mono', monospace; "
-                    "font-size: 11px; "
-                    "font-weight: bold; "
-                    "background: transparent;"
-                    );
-        topLabel->show(); // Принудительно проявляем, блокируя любые скрытия
+    if (currentEditor) {
+        QTextCursor cursor = currentEditor->textCursor();
+        // Единый компактный формат "Стр X, Кол Y"
+        ui->cursorPosLabel->setText(QString("Стр %1, Кол %2")
+            .arg(cursor.blockNumber() + 1)
+            .arg(cursor.columnNumber() + 1));
+        ui->cursorPosLabel->setFont(QFont(QStringLiteral("JetBrains Mono"), 9));
+        ui->cursorPosLabel->setStyleSheet(QStringLiteral("color: #475569; padding: 0 4px;"));
     }
-
-    // Полностью очищаем нижний статусбар, чтобы он оставался чистым для системных логов
-    if (ui->statusbar) {
-        ui->statusbar->clearMessage();
-    }
-    // =========================================================================
 }
-
-
 
 void Neuro_programm::updateJediStatusText(const QString &message, bool isError)
 {
@@ -16025,37 +16308,70 @@ void Neuro_programm::setupDebugInterface()
     });
 
     // =========================================================================
-    // 8. ПАНЕЛЬ ОШИБОК (PROBLEMS CONTAINER)
-    // =========================================================================
-    QWidget *problemsContainer = panelOther ? panelOther->findChild<QWidget*>("problemsContainer") : nullptr;
-    QPushButton *btnHideProblems = panelOther ? panelOther->findChild<QPushButton*>("btnHideProblems") : nullptr;
-    QPushButton *btnToggleProblemsPanel = this->findChild<QPushButton*>("btnToggleProblemsPanel");
+        // 8. ПАНЕЛЬ ОШИБОК (PROBLEMS CONTAINER)
+        // =========================================================================
+        QWidget *problemsContainer = panelOther ? panelOther->findChild<QWidget*>("problemsContainer") : nullptr;
+        QWidget *menuSwitcherStack = panelOther ? panelOther->findChild<QWidget*>("menuSwitcherStack") : nullptr;
+        QWidget *stackedWidget     = panelOther ? panelOther->findChild<QWidget*>("stackedWidget") : nullptr;
+        QPushButton *btnHideProblems = panelOther ? panelOther->findChild<QPushButton*>("btnHideProblems") : nullptr;
+        QPushButton *btnToggleProblemsPanel = this->findChild<QPushButton*>("btnToggleProblemsPanel");
 
-    // 1. Принудительно прячем контейнер проблем при инициализации режима отладки
-    if (problemsContainer) {
-        problemsContainer->hide();
-    }
+        // Жестко гарантируем отсутствие свойства checked
+        if (btnToggleProblemsPanel) {
+            btnToggleProblemsPanel->setCheckable(false);
+        }
 
-    if (btnHideProblems && problemsContainer) {
-        disconnect(btnHideProblems, nullptr, nullptr, nullptr);
-        connect(btnHideProblems, &QPushButton::clicked, this, [problemsContainer, btnToggleProblemsPanel]() {
-            problemsContainer->hide();
-            if (btnToggleProblemsPanel) {
-                btnToggleProblemsPanel->setChecked(false);
+        // Лямбда для гарантированного скрытия панели и схлопывания сплиттера
+        auto hideProblemsAction = [this, problemsContainer]() {
+            if (!panelOther || !mainVerticalSplitter) return;
+
+            if (problemsContainer) {
+                problemsContainer->hide();
             }
-        });
-    }
+            panelOther->hide();
 
-    if (btnToggleProblemsPanel && problemsContainer) {
-        disconnect(btnToggleProblemsPanel, nullptr, nullptr, nullptr);
-        btnToggleProblemsPanel->setCheckable(true);
-        btnToggleProblemsPanel->setChecked(false); // 2. Выставляем тумблер в ВЫКЛЮЧЕНО (отжато)
+            // Схлопываем нижнюю часть сплиттера в 0, возвращая высоту редактору
+            int totalH = mainVerticalSplitter->height();
+            mainVerticalSplitter->setSizes({totalH, 0});
+        };
 
-        // Используем toggled вместо clicked, чтобы состояние корректно обновлялось и программно, и по клику
-        connect(btnToggleProblemsPanel, &QPushButton::toggled, this, [problemsContainer](bool isChecked) {
-            problemsContainer->setVisible(isChecked);
-        });
-    }
+        // 1. Кнопка "Скрыть" (крестик) внутри самой панели проблем
+        if (btnHideProblems) {
+            disconnect(btnHideProblems, nullptr, nullptr, nullptr);
+            connect(btnHideProblems, &QPushButton::clicked, this, hideProblemsAction);
+        }
+
+        // 2. Кнопка в статусбаре — обычный нажимной клик без состояний checked
+        if (btnToggleProblemsPanel) {
+            disconnect(btnToggleProblemsPanel, nullptr, nullptr, nullptr);
+            connect(btnToggleProblemsPanel, &QPushButton::clicked, this,
+                [this, problemsContainer, menuSwitcherStack, stackedWidget, hideProblemsAction]()
+            {
+                if (!panelOther || !mainVerticalSplitter) return;
+
+                // Проверяем реальное состояние отображения виджета проблем
+                bool isAlreadyShown = panelOther->isVisible() &&
+                                      problemsContainer &&
+                                      problemsContainer->isVisible();
+
+                if (isAlreadyShown) {
+                    // Если открыта — закрываем с первого же клика
+                    hideProblemsAction();
+                } else {
+                    // Если скрыта — прячем терминалы и показываем таблицу ошибок
+                    if (menuSwitcherStack) menuSwitcherStack->hide();
+                    if (stackedWidget)     stackedWidget->hide();
+                    if (problemsContainer) problemsContainer->show();
+
+                    panelOther->show();
+
+                    // Выставляем высоту панели 200px
+                    int totalH = mainVerticalSplitter->height();
+                    int panelH = 200;
+                    mainVerticalSplitter->setSizes({qMax(150, totalH - panelH), panelH});
+                }
+            });
+        }
 
     // При старте пульт кнопок отключен до первого брейкпоинта
     setDebugButtonsEnabled(false);
@@ -16749,16 +17065,13 @@ void Neuro_programm::onPromptSubmitted(const QString &promptText)
 
 void Neuro_programm::validatePythonSyntax(const QString &filePath)
 {
-    // Базовая проверка указателей перед стартом фонового процесса Linux
+    // Базовая проверка аргументов и указателей
     if (filePath.isEmpty() || !filePath.endsWith(QStringLiteral(".py"), Qt::CaseInsensitive) || !panelOther)
         return;
 
-    // =========================================================================
-    // 1. УМНОЕ ТЕНЕВОЕ АВТОСОХРАНЕНИЕ С УЧЕТОМ ДВУХ ПАНЕЛЕЙ
-    // =========================================================================
+    // 1. Поиск активного редактора (сначала проверяем правую панель, затем центральный стек)
     QPlainTextEdit *targetEditor = nullptr;
 
-    // Сначала проверяем, не открыт ли запрашиваемый файл прямо сейчас на правой панели
     if (ui->widgetRightCharts && ui->widgetRightCharts->isVisible()) {
         QPlainTextEdit *rightEditor = ui->widgetRightCharts->findChild<QPlainTextEdit*>(QStringLiteral("m_rightCodeEditor"));
         if (rightEditor && rightEditor->objectName() == filePath) {
@@ -16766,44 +17079,49 @@ void Neuro_programm::validatePythonSyntax(const QString &filePath)
         }
     }
 
-    // Если на правой панели файла нет, ищем его по классической левой схеме centralStackedWidget
     if (!targetEditor) {
         QWidget *currentPage = ui->centralStackedWidget->currentWidget();
         if (currentPage) {
             targetEditor = currentPage->findChild<QPlainTextEdit*>();
-            // Если у вас используется кастомный CodeEditor, findChild<QPlainTextEdit*> все равно его найдет, так как он наследуется от него
         }
     }
 
-    // Перезаписываем файл на диск, чтобы flake8 увидел свежие изменения кода
-    // if (targetEditor && targetEditor->objectName() == filePath) {
-    //     QFile file(filePath);
-    //     if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-    //         QTextStream out(&file);
-    //         out.setEncoding(QStringConverter::Utf8);
-    //         out << targetEditor->toPlainText();
-    //         file.close();
-    //     }
-    // }
+    // Теневое сохранение ТОЛЬКО если редактор реально открыт на экране,
+    // его имя совпадает с путем файла и в документе есть несохраненные правки
+    if (targetEditor && targetEditor->objectName() == filePath &&
+        targetEditor->document() && targetEditor->document()->isModified())
+    {
+        QFile file(filePath);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream out(&file);
+            out.setEncoding(QStringConverter::Utf8);
+            out << targetEditor->toPlainText();
+            file.close();
+        }
+    }
 
-    // =========================================================================
-    // 2. ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКА ПРОЦЕССА QPROCESS ДЛЯ LINUX
-    // =========================================================================
+    // 2. Определение пути к flake8 с фоллбэком
+    QString pythonPath = QStringLiteral("/home/elf/venv/bin/flake8");
+    if (!QFile::exists(pythonPath)) {
+        pythonPath = QStringLiteral("flake8");
+    }
+
+    // 3. Создание и настройка асинхронного процесса
     QProcess *syntaxProcess = new QProcess(this);
     syntaxProcess->setProperty("validatedFilePath", filePath);
 
-    QString pythonPath = QStringLiteral("/home/elf/venv/bin/flake8");
-    QStringList arguments;
-    arguments << filePath;
+    connect(syntaxProcess, &QProcess::finished, this, [this, syntaxProcess](int exitCode) {
+        Q_UNUSED(exitCode);
 
-    // Подключаем лямбду на завершение работы утилиты
-    connect(syntaxProcess, &QProcess::finished, this, [this, syntaxProcess]() {
-        QString filePath = syntaxProcess->property("validatedFilePath").toString();
+        // Корректное чтение без случайного пробела в ключе
+        QString currentFilePath = syntaxProcess->property("validatedFilePath").toString();
 
+        // Единственный безопасный вызов удаления процесса
         syntaxProcess->deleteLater();
 
-        // Очищаем таблицу проблем на нижней дочерней панели
-        panelOther->clearErrorsForFile(filePath);
+        if (panelOther) {
+            panelOther->clearErrorsForFile(currentFilePath);
+        }
 
         QByteArray rawOutput = syntaxProcess->readAllStandardOutput();
         QByteArray rawError = syntaxProcess->readAllStandardError();
@@ -16812,22 +17130,20 @@ void Neuro_programm::validatePythonSyntax(const QString &filePath)
             outputText = QString::fromUtf8(rawError).trimmed();
         }
 
+        // Если flake8 не вернул ошибок — сбрасываем подсветку и выходим
         if (outputText.isEmpty()) {
-            // Если ошибок нет — принудительно очищаем красные подчеркивания с документов обеих панелей
-            this->clearHighlighterErrors(filePath);
-            syntaxProcess->deleteLater();
+            this->clearHighlighterErrors(currentFilePath);
             return;
         }
 
-        // =========================================================================
-        // 3. ЖЕЛЕЗНЫЙ АЛГОРИТМ ПОСТРОЧНОГО РАЗБОРА С КОНЦА (ОБХОД СДВИГА КОЛОНОК)
-        // =========================================================================
+        // 4. Построчный разбор вывода утилиты flake8
         QStringList errorLines = outputText.split('\n', Qt::SkipEmptyParts);
-        QList<int> errorRowsList; // Собираем массив строк с ошибками для хайлайтера
+        QList<int> errorRowsList;
 
         for (const QString &errorLine : std::as_const(errorLines)) {
             QStringList parts = errorLine.split(':');
-            if (parts.size() < 4) continue;
+            if (parts.size() < 4)
+                continue;
 
             QString errorRow = parts.at(parts.size() - 3).trimmed();
             QString errorPayload = parts.last().trimmed();
@@ -16840,53 +17156,18 @@ void Neuro_programm::validatePythonSyntax(const QString &filePath)
                 errorDescription = errorPayload.mid(firstSpace + 1).trimmed();
             }
 
-            // Заливаем ошибку в нижнюю таблицу ПАК Студии
-            panelOther->addErrorRow(filePath, errorCode, errorRow, errorDescription);
-
-            // Запоминаем номер строки (переводим в 0-индексируемый формат для Qt)
+            if (panelOther) {
+                panelOther->addErrorRow(currentFilePath, errorCode, errorRow, errorDescription);
+            }
             errorRowsList.append(errorRow.toInt() - 1);
         }
 
-        // =========================================================================
-        // ЭТ АЖ АВТОМАТИЧЕСКОЙОТРИСОВКИ КРАСНЫХ ПОДЧЕРКИВАНИЙ НА ХОЛСТЕ
-        // =========================================================================
-        this->applyHighlighterErrors(filePath, errorRowsList);
-
-        // =========================================================================
-        // 4. УПРАВЛЕНИЕ АДАПТИВНОЙ ГЕОМЕТРИЕЙ СПЛИТТЕРА ОКОН
-        // =========================================================================
-        // if (errorLines.size() > 0 && mainVerticalSplitter) {
-        //     panelOther->setVisible(true);
-        //     panelOther->show();
-        //     int totalHeight = this->height();
-        //     mainVerticalSplitter->setSizes(QList<int>({totalHeight - 320, 320}));
-        // }
-
-        // =========================================================================
-        // МОДИФИЦИРОВАННОЕ УПРАВЛЕНИЕ АДАПТИВНОЙ ГЕОМЕТРИЕЙ СНИЗУ
-        // =========================================================================
-        // Проверяем: если линт запущен из правого окна — ЗАПРЕЩАЕМ открывать panelOther!
-        // bool isRightActive = this->property("isRightPanelFocused").toBool();
-
-        // if (errorLines.size() > 0 && mainVerticalSplitter && !isRightActive)
-        // {
-        //     // Этот блок сработает СТРОГО для левого оригинального окна!
-        //     panelOther->setVisible(true);
-        //     panelOther->show();
-        //     int totalHeight = this->height();
-        //     mainVerticalSplitter->setSizes(QList<int>({totalHeight - 320, 320}));
-        // }
-        // else if (isRightActive)
-        // {
-        //     // Если проверка шла для правой панели — принудительно гарантируем,
-        //     // что нижняя панель логов останется закрытой и не вылезет на экран
-        //     panelOther->setVisible(false);
-        //     panelOther->hide();
-        // }
-
+        // 5. Отрисовка красных подчеркиваний на холсте редактора
+        this->applyHighlighterErrors(currentFilePath, errorRowsList);
     });
 
-    syntaxProcess->start(pythonPath, arguments);
+    // Запуск проверки без блокировки GUI-потока
+    syntaxProcess->start(pythonPath, QStringList() << filePath);
 }
 
 QString Neuro_programm::generateSessionId(const QString& modelTag, const QString& optimizer, const QString& device, const QString& shortComment) {
@@ -17566,5 +17847,521 @@ void Neuro_programm::clearDebugExecutionMarker()
                 editor->update();
             }
         }
+    }
+}
+
+void Neuro_programm::setupStatusBarWidgets() {
+    // ИСПРАВЛЕНО: Присваиваем созданную кнопку переменной класса m_statusErrorBtn, а не создаем локальную!
+    m_statusErrorBtn = new QToolButton(this);
+    m_statusErrorBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_statusErrorBtn->setStyleSheet(
+        "QToolButton {"
+        "  background: transparent;"
+        "  border: none;"
+        "  color: #BBBBBB;"
+        "  font-weight: bold;"
+        "  padding: 2px 5px;"
+        "}"
+        "QToolButton:hover {"
+        "  background-color: rgba(255,255,255,40);"
+        "  border-radius: 3px;"
+        "}"
+    );
+
+    // Устанавливаем начальное состояние
+    m_statusErrorBtn->setText("🟢 No issues");
+
+    // Добавляем в левую часть QStatusBar
+    this->statusBar()->addWidget(m_statusErrorBtn);
+
+    // АКТИВАЦИЯ КНОПКИ: Раскомментировано и добавлена защита от nullptr
+    // connect(m_statusErrorBtn, &QToolButton::clicked, this, [this]() {
+    //     // !!! ВНИМАНИЕ: Замените 'panel_errors' на имя вашей панели с таблицей ошибок !!!
+    //     if (this->panel_errors != nullptr) {
+    //         if (this->panel_errors->isVisible()) {
+    //             this->panel_errors->hide();
+    //         } else {
+    //             this->panel_errors->show();
+    //             this->panel_errors->setFocus();
+    //         }
+    //     }
+    // });
+}
+Q_INVOKABLE void updateStatusBarErrors(int errCount, int warnCount);
+
+void Neuro_programm::updateStatusBarErrors(int errors, int warnings)
+{
+    if (!m_statusErrorBtn) return;
+
+    if (errors == 0 && warnings == 0) {
+        m_statusErrorBtn->setText("🟢 0");
+        m_statusErrorBtn->setToolTip("Синтаксических ошибок и предупреждений не обнаружено");
+        m_statusErrorBtn->setStyleSheet("color: #2da44e; font-weight: normal;");
+    } else {
+        m_statusErrorBtn->setText(QString("🔴 %1  ⚠️ %2").arg(errors).arg(warnings));
+        m_statusErrorBtn->setToolTip(QString("Обнаружено проблем: %1 ошибок, %2 предупреждений\nНажмите для перехода к списку")
+                                     .arg(errors).arg(warnings));
+        m_statusErrorBtn->setStyleSheet("color: #cf222e; font-weight: bold;");
+    }
+
+    // Принудительно уведомляем компоновщик статусбара о смене размера текста
+    m_statusErrorBtn->adjustSize();
+    m_statusErrorBtn->updateGeometry();
+}
+
+void Neuro_programm::updateProblemsTable(const QString &filePath, const QJsonArray &diagnostics)
+{
+    if (!panelOther) return;
+
+    // Ищем таблицу именно по её имени
+    QTableWidget *table = panelOther->findChild<QTableWidget*>("problemsTable");
+    if (!table) {
+        table = this->findChild<QTableWidget*>("problemsTable");
+    }
+
+    if (!table) {
+        qWarning() << ">>> [updateProblemsTable] Ошибка: problemsTable не найдена!";
+        return;
+    }
+
+    // Отключаем сортировку и отрисовку на время обновления для исключения мерцания
+    table->setSortingEnabled(false);
+    table->setUpdatesEnabled(false);
+
+    // Очищаем предыдущие строки
+    table->setRowCount(0);
+
+    QFileInfo fi(filePath);
+    QString shortFileName = fi.fileName();
+
+    for (int i = 0; i < diagnostics.size(); ++i) {
+        QJsonObject diag = diagnostics[i].toObject();
+        int severity = diag.value("severity").toInt(1); // 1 = Error, 2 = Warning
+        QString message = diag.value("message").toString();
+
+        // 1. Извлекаем источник или код ошибки (pyflakes, flake8, F821 и т.д.)
+        QString errorCode;
+        QJsonValue codeVal = diag.value("code");
+        if (codeVal.isString() && !codeVal.toString().isEmpty()) {
+            errorCode = codeVal.toString();
+        } else if (codeVal.isDouble()) {
+            errorCode = QString::number(codeVal.toInt());
+        } else {
+            errorCode = diag.value("source").toString(severity == 1 ? "Error" : "pyflakes");
+        }
+
+        // 2. Координаты ошибки
+        QJsonObject range = diag.value("range").toObject();
+        int line = range.value("start").toObject().value("line").toInt() + 1; // 1-based для пользователя
+        int col  = range.value("start").toObject().value("character").toInt();
+
+        int row = table->rowCount();
+        table->insertRow(row);
+
+        // --- Колонка 0: Код ---
+        QString prefix = (severity == 1) ? QStringLiteral("⛔ ") : QStringLiteral("▲ ");
+        auto *itemCode = new QTableWidgetItem(prefix + errorCode);
+        itemCode->setForeground(severity == 1 ? QColor("#e03e3e") : QColor("#eb910f"));
+        itemCode->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+        // --- Колонка 1: Строка ---
+        auto *itemLine = new QTableWidgetItem(QString::number(line));
+        itemLine->setTextAlignment(Qt::AlignCenter);
+
+        // --- Колонка 2: Описание ошибки ---
+        auto *itemDesc = new QTableWidgetItem(message);
+        itemDesc->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+        // --- Колонка 3: Файл ---
+        auto *itemFile = new QTableWidgetItem(shortFileName);
+        // Сохраняем скрытые данные для перехода к строке по клику
+        itemFile->setData(Qt::UserRole, filePath);
+        itemFile->setData(Qt::UserRole + 1, line);
+        itemFile->setData(Qt::UserRole + 2, col);
+        itemFile->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+        // Раскладываем строго по колонкам шапки
+        table->setItem(row, 0, itemCode);
+        table->setItem(row, 1, itemLine);
+        table->setItem(row, 2, itemDesc);
+        table->setItem(row, 3, itemFile);
+    }
+
+    // Настраиваем режим изменения ширины колонок
+    if (table->horizontalHeader()) {
+        table->resizeColumnToContents(0); // Код
+        table->resizeColumnToContents(1); // Строка
+        table->resizeColumnToContents(3); // Файл
+        // Описание ошибки растягивается на все оставшееся пространство
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    }
+
+    table->setUpdatesEnabled(true);
+    table->viewport()->update();
+}
+
+void Neuro_programm::updateLaunchButtonVisual(const QString &mode)
+{
+    QToolButton *btnDebug = leftSideBarContainer
+        ? leftSideBarContainer->findChild<QToolButton*>("Дебаг")
+        : nullptr;
+    if (!btnDebug) return;
+
+    QLabel *lbl = btnDebug->findChild<QLabel*>();
+
+    if (mode == StudioRunMode::Execute) {
+        if (lbl) lbl->setText("Запуск");
+        btnDebug->setToolTip("Запустить скрипт (Выполнение)");
+    } else if (mode == StudioRunMode::Debug) {
+        if (lbl) lbl->setText("Дебаг");
+        btnDebug->setToolTip("Запустить отладку (Debug)");
+    } else {
+        // По умолчанию — Обучение
+        if (lbl) lbl->setText("Обучение");
+        btnDebug->setToolTip("Запустить пайплайн обучения модели");
+    }
+}
+
+void Neuro_programm::startDebugSessionLogic(bool checked)
+{
+    QToolButton *sideDebugBtn = this->leftSideBarContainer
+            ? this->leftSideBarContainer->findChild<QToolButton*>("Дебаг") : nullptr;
+    QLabel *sideDebugLbl = sideDebugBtn ? sideDebugBtn->findChild<QLabel*>() : nullptr;
+
+    if (checked) {
+        // 1. Проверка сохранения кода
+        if (!this->showSaveConfirmationDialog()) {
+            actDebug->setChecked(false);
+            return;
+        }
+
+        // 2. Проверка открытого проекта
+        if (this->currentOpenProjectPath.isEmpty()) {
+            this->sendSystemNotification("Debug", "Ошибка: Нет открытого проекта!");
+            actDebug->setChecked(false);
+            return;
+        }
+
+        // 3. Получение активной вкладки и имени файла
+        QWidget *currentPage = ui->centralStackedWidget->currentWidget();
+        if (!currentPage || currentPage->objectName().isEmpty() || currentPage->objectName() == "MAIN_SCREEN") {
+            this->sendSystemNotification("Debug", "Выберите файл .py в редакторе для запуска отладки.");
+            actDebug->setChecked(false);
+            return;
+        }
+
+        QString activeScript = currentPage->objectName();
+        if (!activeScript.endsWith(".py", Qt::CaseInsensitive)) {
+            this->sendSystemNotification("Debug", "Отладка поддерживается только для чистых файлов .py");
+            actDebug->setChecked(false);
+            return;
+        }
+
+        if (sideDebugLbl) sideDebugLbl->setText("Стоп дебаг");
+        if (ui->statusbar) {
+            ui->statusbar->showMessage("Режим отладки активирован. Ожидание подключения к debugpy...", 5000);
+        }
+
+        // -----------------------------------------------------------------
+        // 4. МИНИКАРТА И ВЕРТИКАЛЬНЫЙ СКРОЛЛБАР В РЕДАКТОРЕ
+        // -----------------------------------------------------------------
+        // Скрываем миникарту (MinimapArea) с линзой:
+        const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
+        for (MinimapArea *mm : minimaps) {
+            if (mm) mm->setVisible(false);
+        }
+
+        // Включаем нативный вертикальный скроллбар во всех редакторах кода:
+        const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+        for (CodeEditor *ed : editors) {
+            if (ed) {
+                ed->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                if (ed->verticalScrollBar()) {
+                    ed->verticalScrollBar()->setVisible(true);
+                    ed->verticalScrollBar()->setStyleSheet(
+                                "QScrollBar:vertical {"
+                                "    width: 12px;"
+                                "    background: #f8fafc;"
+                                "    margin: 0px;"
+                                "    border: none;"
+                                "}"
+                                "QScrollBar::handle:vertical {"
+                                "    background: #cbd5e1;"
+                                "    min-height: 24px;"
+                                "    border-radius: 4px;"
+                                "}"
+                                "QScrollBar::handle:vertical:hover {"
+                                "    background: #94a3b8;"
+                                "}"
+                                );
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 5. ПОКАЗ И ГЕОМЕТРИЯ НИЖНЕЙ ПАНЕЛИ (СТЕК ВЫЗОВОВ)
+        // -----------------------------------------------------------------
+        if (panelOther) {
+            panelOther->setContentsMargins(0, 0, 0, 0);
+            if (panelOther->layout()) {
+                panelOther->layout()->setContentsMargins(0, 0, 0, 0);
+                panelOther->layout()->setSpacing(0);
+            }
+
+            // Высота 42px гарантирует, что кнопки с иконками не срежутся снизу:
+            QStackedWidget *menuStack = panelOther->findChild<QStackedWidget*>("menuSwitcherStack");
+            if (menuStack) {
+                menuStack->setFixedHeight(42);
+                menuStack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+                menuStack->setCurrentIndex(1); // Тулбар отладки
+
+                // Обнуляем лишние отступы макета страницы с кнопками
+                if (menuStack->currentWidget() && menuStack->currentWidget()->layout()) {
+                    menuStack->currentWidget()->layout()->setContentsMargins(6, 2, 6, 2);
+                    menuStack->currentWidget()->layout()->setSpacing(4);
+                }
+            }
+
+            // Включаем стек вызовов
+            QStackedWidget *mainStack = panelOther->findChild<QStackedWidget*>("stackedWidget");
+            if (mainStack) {
+                mainStack->setCurrentIndex(1);
+            }
+
+            // Скрываем нижнюю панель ошибок
+            QWidget *problemsContainer = panelOther->findChild<QWidget*>("problemsContainer");
+            if (problemsContainer) {
+                problemsContainer->hide();
+            }
+
+            // Задаем строгую компактную высоту нижней панели:
+            panelOther->setMinimumHeight(150);
+            panelOther->setMaximumHeight(220);
+            panelOther->setFixedHeight(190);
+
+            panelOther->setVisible(true);
+            panelOther->show();
+        }
+
+        // -----------------------------------------------------------------
+        // 6. НАСТРОЙКА ВЕРТИКАЛЬНОГО СПЛИТТЕРА (КОД + ПАНЕЛЬ)
+        // -----------------------------------------------------------------
+        if (mainVerticalSplitter) {
+            mainVerticalSplitter->setContentsMargins(0, 0, 0, 0);
+            if (mainVerticalSplitter->layout()) {
+                mainVerticalSplitter->layout()->setContentsMargins(0, 0, 0, 0);
+            }
+
+            // Верхний редактор забирает всё пространство (stretch 1), панель держит 190px (stretch 0)
+            mainVerticalSplitter->setStretchFactor(0, 1);
+            mainVerticalSplitter->setStretchFactor(1, 0);
+
+            int totalH = mainVerticalSplitter->height();
+            if (totalH <= 0) totalH = this->height();
+            if (totalH <= 0) totalH = 800;
+
+            int bottomH = 190;
+            int topH = qMax(200, totalH - bottomH);
+            mainVerticalSplitter->setSizes(QList<int>() << topH << bottomH);
+        }
+
+        // -----------------------------------------------------------------
+        // 7. ПОКАЗ ПРАВОЙ ПАНЕЛИ ДЕБАГА
+        // -----------------------------------------------------------------
+        if (ui->rightDebugPanel) {
+            ui->rightDebugPanel->setContentsMargins(0, 0, 0, 0);
+            if (ui->rightDebugPanel->layout()) {
+                ui->rightDebugPanel->layout()->setContentsMargins(0, 0, 0, 0);
+            }
+            ui->rightDebugPanel->setVisible(true);
+            ui->rightDebugPanel->show();
+            ui->rightDebugPanel->setFixedWidth(330);
+            ui->rightDebugPanel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+        }
+
+        // Выравниваем левый док-виджет
+        if (ui->leftDockWidget) {
+            ui->leftDockWidget->setContentsMargins(0, 0, 0, 0);
+            if (ui->leftDockWidget->widget() && ui->leftDockWidget->widget()->layout()) {
+                ui->leftDockWidget->widget()->layout()->setContentsMargins(0, 0, 0, 0);
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 8. ПЕРЕДАЧА ТОЧЕК ОСТАНОВА И СТАРТ СЕССИИ DEBUGGER
+        // -----------------------------------------------------------------
+        QList<int> currentBreakpoints;
+        CodeEditor *activeEditor = currentPage->findChild<CodeEditor*>();
+        if (!activeEditor) {
+            activeEditor = qobject_cast<CodeEditor*>(currentPage);
+        }
+        if (activeEditor) {
+            currentBreakpoints = activeEditor->getActiveBreakpoints();
+        }
+
+        QSettings ideConfig(QDir::homePath() + "/.config/PyTorchStudio/IDE.conf", QSettings::IniFormat);
+        QString activeVenv = ideConfig.value("python/global_venv_path").toString();
+        if (activeVenv.isEmpty()) {
+            activeVenv = this->currentOpenProjectPath + "/venv";
+        }
+
+        if (this->pyDebugger) {
+            this->pyDebugger->updateBreakpoints(activeScript, currentBreakpoints);
+            this->pyDebugger->startDebugSession(this->currentOpenProjectPath, activeScript, activeVenv);
+        }
+
+    } else {
+        // =================================================================
+        // ВЕТКА ОТКЛЮЧЕНИЯ: ПОЛЬЗОВАТЕЛЬ НАЖАЛ "СТОП ДЕБАГ"
+        // =================================================================
+        if (sideDebugLbl) sideDebugLbl->setText("Дебаг");
+
+        if (this->pyDebugger) {
+            this->pyDebugger->stopDebugSession();
+        }
+
+        // 1. Возвращаем миникарту (MinimapArea) с линзой обратно
+        const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
+        for (MinimapArea *mm : minimaps) {
+            if (mm) mm->setVisible(true);
+        }
+
+        // 2. Отключаем отдельный скроллбар (если в обычном режиме используется миникарта)
+        const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+        for (CodeEditor *ed : editors) {
+            if (ed) {
+                ed->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            }
+        }
+
+        // 3. Скрываем панель дебага и возвращаем редактору 100% высоты
+        if (panelOther) {
+            panelOther->setVisible(false);
+            panelOther->hide();
+            panelOther->setMaximumHeight(QWIDGETSIZE_MAX); // Снимаем лимит высоты
+        }
+
+        if (mainVerticalSplitter) {
+            int totalH = this->height() > 0 ? this->height() : 800;
+            mainVerticalSplitter->setSizes(QList<int>() << totalH << 0);
+        }
+
+        // 4. Скрываем правую панель отладки
+        if (ui->rightDebugPanel) {
+            ui->rightDebugPanel->setVisible(false);
+            ui->rightDebugPanel->hide();
+        }
+
+        if (ui->statusbar) {
+            ui->statusbar->showMessage("Сессия отладки прервана.", 3000);
+        }
+
+        this->sendSystemNotification("Debug", "Сессия отладки прервана.");
+    }
+
+    if (ui && ui->centralwidget && ui->centralwidget->layout()) {
+        ui->centralwidget->layout()->invalidate();
+        ui->centralwidget->layout()->activate();
+    }
+    this->update();
+}
+
+void Neuro_programm::onLaunchButtonClicked(bool checked)
+{
+    QSettings settings;
+    QString activeMode = settings.value(StudioRunMode::Key, StudioRunMode::Train).toString();
+
+    qDebug() << ">>> [LAUNCHER] Нажата кнопка пуска. Активный режим:" << activeMode;
+
+    if (activeMode == StudioRunMode::Train) {
+        // Режим 1: Обучение
+        // Вызываем логику actStartTrain
+        if (actStartTrain) {
+            actStartTrain->setChecked(checked);
+            actStartTrain->trigger();
+        }
+    }
+    else if (activeMode == StudioRunMode::Execute) {
+        // Режим 2: Обычное выполнение скрипта
+        this->runActiveScriptInTerminal();
+    }
+    else if (activeMode == StudioRunMode::Debug) {
+        // Режим 3: Отладка (PDB/debugpy)
+        this->startDebugSessionLogic(checked);
+    }
+}
+
+void Neuro_programm::runActiveScriptInTerminal()
+{
+    // 1. Проверяем, открыт ли проект
+    if (this->currentOpenProjectPath.isEmpty()) {
+        this->sendSystemNotification("Выполнение", "Ошибка: Нет открытого проекта!");
+        return;
+    }
+
+    // 2. Получаем текущий активный файл из редактора
+    QWidget *currentPage = ui->centralStackedWidget->currentWidget();
+    if (!currentPage || currentPage->objectName().isEmpty() || currentPage->objectName() == "MAIN_SCREEN") {
+        this->sendSystemNotification("Выполнение", "Откройте скрипт Python для запуска.");
+        return;
+    }
+
+    QString scriptPath = currentPage->objectName();
+    if (!scriptPath.endsWith(".py", Qt::CaseInsensitive)) {
+        this->sendSystemNotification("Выполнение", "Запуск поддерживается только для файлов .py");
+        return;
+    }
+
+    // 3. Сохраняем файл перед выполнением, если он изменен
+    this->saveCurrentActiveFile();
+
+    // 4. Разворачиваем нижнюю панель (panelOther) в режим терминала
+    if (panelOther && mainVerticalSplitter) {
+        panelOther->show();
+        panelOther->setVisible(true);
+
+        // Переключаем panelOther на консоль/терминал
+        panelOther->activateMode(panel_other::TerminalMode, mainVerticalSplitter);
+
+        int totalH = mainVerticalSplitter->height();
+        mainVerticalSplitter->setSizes({qMax(150, totalH - 250), 250});
+    }
+
+    // 5. Отправляем команду запуска в терминал panelOther или запускаем процесс
+    // Если используется REPL / встроенный шелл:
+    QSettings ideConfig(QDir::homePath() + "/.config/PyTorchStudio/IDE.conf", QSettings::IniFormat);
+    QString venvPython = ideConfig.value("python/global_venv_path").toString();
+    if (venvPython.isEmpty() || !QFile::exists(venvPython)) {
+        venvPython = this->currentOpenProjectPath + "/venv/bin/python3";
+    }
+
+    QString runCommand = QString("%1 \"%2\"\n").arg(venvPython, scriptPath);
+    qDebug() << ">>> [RUN SCRIPT] Запуск команды:" << runCommand;
+
+    // Передаем команду в терминал:
+    // panelOther->sendTerminalInput(runCommand);
+    // Либо если вывод идет в REPL:
+    // panelOther->executeShellCommand(runCommand);
+}
+
+void Neuro_programm::updateMinimapsVisibility(bool splitActive)
+{
+    // Находим все MinimapArea в пределах центрального контейнера
+    const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
+    for (MinimapArea *mm : minimaps) {
+        if (!mm) continue;
+        // В сплит-режиме скрываем миникарты
+        mm->setVisible(!splitActive);
+    }
+
+    // Если миникарта скрыта, возвращаем текстовым редакторам нативный скроллбар
+    const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+    for (CodeEditor *ed : editors) {
+        if (!ed) continue;
+        ed->setVerticalScrollBarPolicy(splitActive ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
+        ed->update();
     }
 }

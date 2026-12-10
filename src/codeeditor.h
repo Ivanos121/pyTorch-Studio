@@ -2,6 +2,8 @@
 #ifndef CODEEDITOR_H
 #define CODEEDITOR_H
 
+#include "erroroverlaywidget.h"
+
 #include <QPlainTextEdit>
 #include <QWidget>
 #include <QPainter>
@@ -24,6 +26,8 @@
 #include <QTextBlock>
 #include <QHBoxLayout>
 #include <QList>
+#include "types.h"
+
 
 class CodeEditor;
 class Neuro_program;
@@ -126,6 +130,8 @@ public:
     void setChangesAsSaved();
     void handleGutterClick(const QPoint &pos);
     QList<int> getActiveBreakpoints() const;
+    void feedLspData(const QByteArray &data);
+    void updateOverlayPosition();
 
     struct LspErrorData {
         int line;
@@ -160,6 +166,7 @@ public slots:
     void zoomInText(int step = 1);
     void zoomOutText(int step = 1);
     void resetTextZoom();
+    void applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &selections);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -180,7 +187,7 @@ private slots:
     void updateLineNumberArea(const QRect &rect, int dy);
     void onLspReadyRead();
     void sendLspDidChange();
-    void applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &selections);
+    //void applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &selections);
     void matchBrackets();
     void showEditorContextMenu(const QPoint &pos);
     void onToggleCommentRequested();
@@ -189,11 +196,12 @@ private slots:
     void onCheckSyntaxRequested();
     void showLspCompletionsInGui(const QJsonArray &completionsArray);
     void showLspCompletionsInGui(const QStringList &completions);
-    void drawLspErrorsInGui(const QList<CodeEditor::LspErrorData> &errors);
     void processSubmittedPrompt(const QString &promptText);
+    void setAllLspDiagnostics(const QJsonArray &diagnosticsArray);
 
 private:
     QMap<int, QString> m_inlineValues;
+    ErrorOverlayWidget* m_errorOverlay = nullptr;
     QCompleter *c = nullptr;
     bool m_isInsertingMultiCaret = false;
     qint64 m_lastKeyPressTime = 0;
@@ -236,6 +244,8 @@ private:
     MinimapArea *minimapArea;
     QList<QTextCursor> m_virtualCursors;
     void updateVirtualCursorHighlights();
+    void moveCursorToLineAndColumn(int line, int column);
+    void setDiagnostics(const std::vector<DiagnosticIssue> &issues);
 };
 Q_DECLARE_METATYPE(QList<int>)
 

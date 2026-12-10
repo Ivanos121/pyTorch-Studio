@@ -163,6 +163,10 @@ add_executable(pytorch-studio ${PROJECT_SOURCES}
     src/all_spisok_progects_panel.h src/all_spisok_progects_panel.cpp
     src/statuscomboboxdelegate.h src/statuscomboboxdelegate.cpp
     src/projectindicatorsproxymodel.h src/projectindicatorsproxymodel.cpp
+    src/erroroverlaywidget.h src/erroroverlaywidget.cpp
+    src/types.h
+    src/run_modes.h
+    src/mysplashscreen.h src/mysplashscreen.cpp
 )
 
 # Указываем пути поиска заголовочных файлов

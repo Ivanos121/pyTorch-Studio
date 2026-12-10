@@ -263,8 +263,11 @@ private slots:
     void open_STM_work();
     void openAiPromptBox();
     void onPromptSubmitted(const QString &promptText);
-
+    void updateStatusBarErrors(int errors, int warnings);
     void onFileComboBoxIndexChanged(int index);
+    void updateProblemsTable(const QString &filePath, const QJsonArray &diagnostics);
+    void onLaunchButtonClicked(bool checked);
+
 private:
     bool isMediaActive = false;
     QComboBox *m_clonedFileComboBox;
@@ -350,6 +353,7 @@ private:
     QPushButton *btnMinimize = nullptr;
     QPushButton *btnMaximize = nullptr;
     QPushButton *btnExit = nullptr;
+    QToolButton* m_statusErrorBtn = nullptr;
     QPoint m_dragPosition;
     QWidget *topHeaderPanel = nullptr;
     QLabel *topTitleLabel = nullptr;
@@ -375,6 +379,17 @@ private:
     QAction *actStop;
     QAction *actStepOut;
     QPlainTextEdit *logEdit;
+    QWidget     *m_rightToolbarGroup   = nullptr;
+    QComboBox   *m_rightFileComboBox   = nullptr;
+    QToolButton *m_btnRightCloseFile   = nullptr;
+    QComboBox   *m_rightFuncComboBox   = nullptr;
+    QLabel      *m_lblRightCursorPos   = nullptr;
+    QToolButton *m_btnCloseRightPane   = nullptr;
+    QToolButton *m_btnCloseLeftPane    = nullptr;
+
+    // Вспомогательный метод переключения миникарт
+    void updateMinimapsVisibility(bool splitActive);
+    void updateSplitButtonActivity();
     void updateTabName();
     void setFileModifiedState(CodeEditor *editor, bool modified);
     bool archiveProject(const QString &sourceDir, const QString &outputSavePath);
@@ -408,5 +423,12 @@ private:
     void applyHighlighterErrors(const QString &filePath, const QList<int> &errorLines);
     void clearHighlighterErrors(const QString &filePath);
     void resetFileControlsToDefault();
+    void setupStatusBarWidgets();
+    void sendLspNotification(const QString &method, const QJsonObject &params);
+    void executeCurrentMode(bool checked = false);
+    void updateLaunchButtonVisual(const QString &mode);
+    void runActiveScriptInTerminal();
+    void startDebugSessionLogic(bool checked);
+    void startTrainingSessionLogic(bool checked);
 };
 #endif // NEURO_PROGRAMM_H

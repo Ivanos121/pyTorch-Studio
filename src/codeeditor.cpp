@@ -6,6 +6,7 @@
 #include "stickyscrollarea.h"
 #include "qhtmldelegate.h"
 #include "aipromptwidget.h"
+#include "erroroverlaywidget.h"
 
 #include <QJsonObject>
 #include <QJsonArray>
@@ -35,6 +36,7 @@
 #include <QSettings>
 #include <QStyleFactory>
 #include <qtconcurrentrun.h>
+#include <vector>
 
 QList<CodeEditor::LspErrorData> CodeEditor::currentLspErrors;
 
@@ -205,6 +207,12 @@ void PythonHighlighter::loadThemeSettings()
 
 CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
 {
+    // =========================================================================
+    // ЖЕСТКАЯ РЕГИСТРАЦИЯ ТИПОВ ДЛЯ МЕЖПОТОКОВОГО СИГНАЛА И INVOKE_METHOD
+    // =========================================================================
+    qRegisterMetaType<QList<QTextEdit::ExtraSelection>>("QList<QTextEdit::ExtraSelection>");
+    qRegisterMetaType<QList<QTextEdit::ExtraSelection>>("const QList<QTextEdit::ExtraSelection>&");
+
     // Инициализируем флаги и базовые переменные
     this->isLspFreeze = false; //
     this->lspDocumentVersion = 1; // Стартовая версия документа для сессии
@@ -499,6 +507,27 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
                 aiWidget->lineEdit()->setFocus();
             });
 
+    // Создаем виджет, передавая сам редактор в качестве родителя
+    m_errorOverlay = new ErrorOverlayWidget(this);
+
+    // При клике на стрелки виджета перемещаем курсор редактора
+    connect(m_errorOverlay, &ErrorOverlayWidget::jumpToRequested, this, &CodeEditor::moveCursorToLineAndColumn);
+
+    // QTimer::singleShot(1000, this, [this]() {
+    //     QList<QTextEdit::ExtraSelection> testSelections;
+    //     QTextEdit::ExtraSelection sel;
+    //     sel.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+    //     sel.format.setUnderlineColor(Qt::red);
+    //     sel.format.setToolTip("Тестовая ошибка компилятора");
+
+    //     QTextCursor cur(this->document());
+    //     cur.movePosition(QTextCursor::Start);
+    //     cur.movePosition(QTextCursor::EndOfLine, QTextCursor::KeepAnchor);
+    //     sel.cursor = cur;
+    //     testSelections.append(sel);
+
+    //     this->applySelectionsFromLsp(testSelections);
+    // });
 }
 
 CodeEditor::~CodeEditor()
@@ -533,15 +562,26 @@ int CodeEditor::lineNumberAreaWidth()
     int max = qMax(1, blockCount());
     while (max >= 10) {
         max /= 10;
-        digits++;
+        ++digits;
     }
-    // Увеличиваем аппаратный базовый отступ до 32 пикселей под брейкпоинты
-    return 32 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits;
+
+    // Ширина для цифр
+    int space = 10 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits;
+
+    // ОБЯЗАТЕЛЬНО: добавляем ширину зоны кнопок сворачивания кодов (фолдинга)
+    int foldAreaWidth = 20; // или ваша переменная foldingAreaWidth()
+
+    return space + foldAreaWidth;
 }
 
 void CodeEditor::updateLineNumberAreaWidth(int /* newBlockCount */) {
-    // ЖЕСТКИЙ ФИКС НАЛОЖЕНИЯ: Слева отступаем под номера и фолдинг, а справа — строго 70px под миникарту!
-    setViewportMargins(lineNumberAreaWidth() + foldingAreaWidth(), 0, 70, 0);
+    // Левый отступ вьюпорта ДОЛЖЕН быть строго равен полной ширине левой панели:
+    int leftMargin = lineNumberAreaWidth();
+
+    // Если есть правая миникарта:
+    int rightMargin = 0; // или minimapWidth()
+
+    setViewportMargins(lineNumberAreaWidth() + 25, 0, 0, 0);
 }
 
 void CodeEditor::updateLineNumberArea(const QRect &rect, int dy) {
@@ -562,8 +602,16 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
 
     // 1. Даем базовому классу Qt пересчитать стандартное текстовое окно
     QPlainTextEdit::resizeEvent(e);
+    //this->updateOverlayPosition();
 
     QRect cr = contentsRect();
+    int areaWidth = lineNumberAreaWidth();
+
+    if (lineNumberArea) {
+        lineNumberArea->setGeometry(QRect(cr.left(), cr.top(), areaWidth, cr.height()));
+    }
+
+    updateOverlayPosition();
     int lineNumWidth = lineNumberAreaWidth();
     int foldWidth = foldingAreaWidth();
     int mWidth = 70; // Ширина миникарты
@@ -588,6 +636,22 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
 
     if (m_stickyScrollWidget) {
         m_stickyScrollWidget->updateGeometrySize();
+    }
+
+    // =========================================================================
+    // ПОЗИЦИОНИРОВАНИЕ ПАНЕЛИ ОШИБОК (ErrorOverlayWidget)
+    // =========================================================================
+    if (this->m_errorOverlay != nullptr) {
+        // Определяем ширину вертикального скроллбара, чтобы виджет его не перекрывал
+        int scrollbarWidth = this->verticalScrollBar()->isVisible() ? this->verticalScrollBar()->width() : 0;
+
+        // Дополнительно учитываем ширину миникарты (mWidth), так как она прижата к правому краю
+        int rightOffset = mWidth + scrollbarWidth + 10; // 10px — аккуратный отступ от миникарты
+
+        int x = this->width() - m_errorOverlay->width() - rightOffset;
+        int y = 10; // 10px — отступ сверху окна редактора (или под sticky scroll, если нужно)
+
+        m_errorOverlay->move(x, y);
     }
 
     isResizing = false;
@@ -1750,6 +1814,7 @@ void CodeEditor::onLspReadyRead()
                 int docTotalChars = this->document()->characterCount(); // Максимальный лимит ОЗУ
 
                 // НАЙДИТЕ ЦИКЛ РАЗБОРА ДИАГНОСТИКИ (ОРИЕНТИР СТРОКА 3083) И ПЕРЕПИШИТЕ ЕГО ВНУТРЕННОСТИ:
+                // codeeditor.cpp внутри ветки publishDiagnostics
                 for (int i = 0; i < diagnostics.size(); ++i) {
                     QJsonObject diagObj = diagnostics[i].toObject();
                     QJsonObject range = diagObj.value("range").toObject();
@@ -1759,36 +1824,51 @@ void CodeEditor::onLspReadyRead()
                     int startLine = start.value("line").toInt();
                     int startChar = start.value("character").toInt();
                     int endChar = end.value("character").toInt();
+                    int severity = diagObj.value("severity").toInt(1); // 1 = Error, 2 = Warning
+                    QString message = diagObj.value("message").toString();
+                    QString code = diagObj.value("code").toVariant().toString();
 
-                    QTextCursor cursor(this->document());
                     QTextBlock block = this->document()->findBlockByLineNumber(startLine);
-
                     if (block.isValid()) {
-                        int docTotalChars = this->document()->characterCount(); // Актуальный размер текста
+                        int docTotalChars = this->document()->characterCount();
                         int startPos = block.position() + startChar;
                         int endPos = block.position() + endChar;
 
-                        // === БРОНИРОВАННЫЙ UX-ПРЕДОХРАНИТЕЛЬ ОТ ВЫЛЕТА ЗА ГРАНИЦЫ ===
                         if (startPos < 0) startPos = 0;
                         if (endPos >= docTotalChars) endPos = docTotalChars - 1;
                         if (startPos > endPos) std::swap(startPos, endPos);
 
-                        // Только если координаты валидны внутри ОЗУ, двигаем курсор
-                        if (startPos >= 0 && endPos < docTotalChars && startPos <= endPos) {
+                        if (startPos >= 0 && endPos <= docTotalChars && startPos <= endPos) {
                             QTextEdit::ExtraSelection selection;
-                            selection.format.setUnderlineColor(Qt::red);
-                            selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
 
+                            // Задаем стиль волнистой линии
+                            selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+                            if (severity == 1) {
+                                selection.format.setUnderlineColor(Qt::red);
+                            } else {
+                                selection.format.setUnderlineColor(QColor(255, 165, 0)); // Оранжевый для Warning
+                            }
+
+                            // ВАЖНО: сохраняем сообщение в ToolTip формата ячейки
+                            selection.format.setToolTip(message);
+                            selection.format.setProperty(QTextFormat::UserProperty, code);
+
+                            QTextCursor cursor(this->document());
                             cursor.setPosition(startPos);
                             cursor.setPosition(endPos, QTextCursor::KeepAnchor);
                             selection.cursor = cursor;
+
                             newSelections.append(selection);
                         }
                     }
                 }
 
-                QMetaObject::invokeMethod(this, "applySelectionsFromLsp", Qt::QueuedConnection,
-                                          Q_ARG(QList<QTextEdit::ExtraSelection>, newSelections));
+                // QMetaObject::invokeMethod(this, "applySelectionsFromLsp", Qt::QueuedConnection,
+                //                           Q_ARG(QList<QTextEdit::ExtraSelection>, newSelections));
+
+                QMetaObject::invokeMethod(this, [this, newSelections]() {
+                    this->applySelectionsFromLsp(newSelections);
+                }, Qt::QueuedConnection);
             }
 
             // =================================================================
@@ -1990,41 +2070,175 @@ void CodeEditor::sendLspDidChange()
     }
 }
 
+// void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &selections)
+// {
+//     // Отладочный лог контроля шлюза данных
+//     qDebug() << "=== [LSP ДИАГНОСТИКА] МЕТОД ВЫЗВАН! Прилетело маркеров:" << selections.size();
+
+//     // 1. Запоминаем прилетевшие от pylsp маркеры в памяти класса
+//     m_currentLspSelections = selections;
+
+//     if (lineNumberArea) {
+//         lineNumberArea->update();
+//     }
+
+//     // =========================================================================
+//     // ШАГ 2: ПЕРЕДАЧА ДАННЫХ В ПЛАВАЮЩИЙ ВИДЖЕТ И КЭШ КАРТОЧЕК
+//     // =========================================================================
+//     if (this->m_errorOverlay != nullptr) {
+//         std::vector<DiagnosticIssue> overlayIssues;
+
+//         // Очищаем кэш глобальных ошибок студии для карточек ToolTip
+//         Neuro_programm::globalLspErrors.clear();
+
+//         for (const auto& selection : std::as_const(m_currentLspSelections)) {
+//             DiagnosticIssue issue;
+//             issue.line = selection.cursor.blockNumber();
+
+//             int blockStartPos = selection.cursor.block().position();
+//             issue.column = qMax(0, selection.cursor.selectionStart() - blockStartPos);
+//             issue.message = selection.format.toolTip();
+//             issue.isError = (selection.format.underlineColor() == Qt::red);
+
+//             overlayIssues.push_back(issue);
+
+//             // Заполняем структуру LspErrorData для внутренней логики
+//             CodeEditor::LspErrorData globalData;
+//             globalData.line = issue.line;
+//             globalData.startChar = issue.column;
+//             globalData.endChar = qMax(0, selection.cursor.selectionEnd() - blockStartPos);
+//             globalData.isError = issue.isError;
+
+//             CodeEditor::currentLspErrors.append(globalData);
+//         }
+
+//         // Передаем данные в пульт управления в углу
+//         this->m_errorOverlay->updateData(overlayIssues);
+
+//         // Принудительно вызываем позиционирование оверлея
+//         QResizeEvent fakeEvent(this->size(), this->size());
+//         this->resizeEvent(&fakeEvent);
+//     }
+
+//     // =========================================================================
+//     // ШАГ 3: ОБНОВЛЕНИЕ СТАТУС-БАРА ГЛАВНОГО ОКНА
+//     // =========================================================================
+//     if (Neuro_programm::self)
+//     {
+//         int errCount = 0;
+//         int warnCount = 0;
+//         for (const auto& sel : m_currentLspSelections) {
+//             if (sel.format.underlineColor() == Qt::red) errCount++;
+//             else warnCount++;
+//         }
+
+//         // Вывод первой критической ошибки на нижнюю панель Студии
+//         if (!m_currentLspSelections.isEmpty() && Neuro_programm::self->statusBar()) {
+//             QString firstErrorMessage = m_currentLspSelections[0].format.toolTip();
+//             int errorLine = m_currentLspSelections[0].cursor.blockNumber() + 1;
+//             Neuro_programm::self->statusBar()->showMessage(
+//                 QString(" Ошибка на строке %1: %2").arg(errorLine).arg(firstErrorMessage),
+//                 5000
+//                 );
+//         }
+
+//         // Синхронизируем счетчики с кнопкой в статус-баре
+//         QMetaObject::invokeMethod(Neuro_programm::self, "updateStatusBarErrors",
+//                                   Qt::QueuedConnection,
+//                                   Q_ARG(int, errCount),
+//                                   Q_ARG(int, warnCount));
+
+//         QMetaObject::invokeMethod(Neuro_programm::self, "refreshProblemsTableView",
+//                                   Qt::QueuedConnection);
+//     }
+
+//     // ГЛАВНЫЙ СБОРЩИК ГРАФИКИ: вызываем монолитный рендер всех слоев одновременно
+//     this->updateExtraSelections();
+// }
+
 void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &selections)
 {
+    // 1. Сохраняем новые маркеры
     m_currentLspSelections = selections;
-        if (lineNumberArea) {
-            lineNumberArea->update();
+    m_lspDiagnosticSelections = selections;
+
+    if (lineNumberArea) {
+        lineNumberArea->update();
     }
 
-    if (Neuro_programm::self)
-    {
-        int totalErrors = selections.size();
+    // 2. Очищаем списки перед заполнением
+    Neuro_programm::globalLspErrors.clear();
+    CodeEditor::currentLspErrors.clear();
 
-            // === СМАРТ-ВРЕЗКА: ЕСЛИ ЕСТЬ ОШИБКА, НО UI ЕЁ НЕ ПОКАЗАЛ — ВЫВОДИМ ТЕКСТ В ЛОГ ===
-            if (totalErrors > 0 && Neuro_programm::self->statusBar()) {
-            // Берем текстовое сообщение из глобального кэша ошибок вашей Студии
-            if (!Neuro_programm::globalLspErrors.isEmpty()) {
-                QString firstErrorMessage = Neuro_programm::globalLspErrors[0].message;
-                int errorLine = Neuro_programm::globalLspErrors[0].line + 1;
+    // ОБЪЯВЛЯЕМ ВЕКТОР ПЕРЕД ЦИКЛОМ:
+    std::vector<DiagnosticIssue> overlayIssues;
 
-                // Выводим развернутый текст ошибки прямо на нижнюю панель Студии!
-                Neuro_programm::self->statusBar()->showMessage(
-                    QString("⚠️ Ошибка на строке %1: %2").arg(errorLine).arg(firstErrorMessage), 5000
-                    );
-            }
+    for (const auto& selection : std::as_const(m_currentLspSelections)) {
+        if (selection.cursor.isNull()) continue;
+
+        QTextBlock blk = selection.cursor.block();
+        int blockStartPos = blk.position();
+
+        DiagnosticIssue issue;
+        issue.line = blk.blockNumber();
+        issue.column = qMax(0, selection.cursor.selectionStart() - blockStartPos);
+        issue.message = selection.format.toolTip();
+        issue.isError = (selection.format.underlineColor() == Qt::red);
+
+        overlayIssues.push_back(issue);
+
+        // Для всплывающих карточек ToolTip в Neuro_programm
+        Neuro_programm::LspErrorData neuroData;
+        neuroData.line = issue.line;
+        neuroData.startChar = issue.column;
+        neuroData.endChar = qMax(0, selection.cursor.selectionEnd() - blockStartPos);
+        neuroData.isError = issue.isError;
+        neuroData.message = issue.message;
+        Neuro_programm::globalLspErrors.append(neuroData);
+
+        // Для внутреннего списка CodeEditor
+        CodeEditor::LspErrorData editorData;
+        editorData.line = issue.line;
+        editorData.startChar = issue.column;
+        editorData.endChar = qMax(0, selection.cursor.selectionEnd() - blockStartPos);
+        editorData.isError = issue.isError;
+        CodeEditor::currentLspErrors.append(editorData);
+    }
+
+    // 3. Отдаем сформированный вектор в ErrorOverlayWidget
+    if (this->m_errorOverlay != nullptr) {
+        this->m_errorOverlay->updateData(overlayIssues);
+        this->updateOverlayPosition();
+    }
+
+    // 4. Обновление статус-бара главного окна
+    if (Neuro_programm::self) {
+        int errCount = 0;
+        int warnCount = 0;
+        for (const auto& sel : m_currentLspSelections) {
+            if (sel.format.underlineColor() == Qt::red) errCount++;
+            else warnCount++;
         }
 
-        QMetaObject::invokeMethod(Neuro_programm::self, "updateJediStatusTextFromLsp",
+        if (!m_currentLspSelections.isEmpty() && Neuro_programm::self->statusBar()) {
+            QString firstErrorMessage = m_currentLspSelections[0].format.toolTip();
+            int errorLine = m_currentLspSelections[0].cursor.blockNumber() + 1;
+            Neuro_programm::self->statusBar()->showMessage(
+                QString(" Ошибка на строке %1: %2").arg(errorLine).arg(firstErrorMessage),
+                5000
+                );
+        }
+
+        QMetaObject::invokeMethod(Neuro_programm::self, "updateStatusBarErrors",
                                   Qt::QueuedConnection,
-                                  Q_ARG(int, totalErrors));
-
-            if (Neuro_programm::self->statusBar()) {
-                Neuro_programm::self->statusBar()->repaint();
-                Neuro_programm::self->statusBar()->update();
-        }
-            QMetaObject::invokeMethod(Neuro_programm::self, "refreshProblemsTableView", Qt::QueuedConnection);
+                                  Q_ARG(int, errCount),
+                                  Q_ARG(int, warnCount));
+        QMetaObject::invokeMethod(Neuro_programm::self, "refreshProblemsTableView",
+                                  Qt::QueuedConnection);
     }
+
+    // 5. Монолитная отрисовка подчеркиваний на холсте
+    this->updateExtraSelections();
 }
 
 void CodeEditor::sendLspDidOpen()
@@ -2225,7 +2439,7 @@ bool CodeEditor::event(QEvent *event)
             QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
             QPoint spawnPos = this->property("lastTooltipGlobalPos").toPoint();
             // Закрываем окно, только если мышь реально сдвинулась дальше чем на 15 пикселей от места вызова
-            if ((mouseEvent->globalPos() - spawnPos).manhattanLength() > 15) {
+            if ((mouseEvent->globalPosition().toPoint() - spawnPos).manhattanLength() > 15) {
                 activeHover->close();
                 activeHover->deleteLater();
                 this->setProperty("currentHoverWidget", QVariant());
@@ -2246,44 +2460,34 @@ bool CodeEditor::event(QEvent *event)
         QHelpEvent *helpEvent = static_cast<QHelpEvent *>(event);
         QTextCursor cursor = this->cursorForPosition(helpEvent->pos());
         int mouseLine = cursor.blockNumber();
-        int mouseChar = cursor.columnNumber();
+        int mouseChar = cursor.positionInBlock();
 
-        // ---------------------------------------------------------------------
-        // ШАГ 1: КАРТОЧКА ОШИБКИ В СТИЛЕ СОВРЕМЕННЫХ IDE
-        // ---------------------------------------------------------------------
+        // ШАГ 1: Поиск ошибки под курсором мыши
         for (const auto& error : std::as_const(Neuro_programm::globalLspErrors))
         {
-            if (error.line == mouseLine && mouseChar >= error.startChar && mouseChar <= error.endChar)
+            // Проверяем строку и вхождение курсора в диапазон ошибки
+            if (error.line == mouseLine && mouseChar >= error.startChar && mouseChar <= qMax(error.startChar + 1, error.endChar))
             {
-                // Цвета бейджа в зависимости от типа
                 bool isErr = error.isError;
-                QString badgeBg    = isErr ? "#FFEBE9" : "#FFF8C5";
+                QString badgeBg = isErr ? "#FFEBE9" : "#FFF8C5";
                 QString badgeColor = isErr ? "#CF222E" : "#9A6700";
-                QString badgeText  = isErr ? "Error" : "Warning";
-                QString codeTag    = error.code.isEmpty() ? "" : QString("&nbsp;&nbsp;<span style='color: #57609A; font-family: monospace; font-size: 11px;'>[%1]</span>").arg(error.code);
+                QString badgeText = isErr ? "Error" : "Warning";
+                QString codeTag = error.code.isEmpty() ? "" :
+                                      QString("&nbsp;&nbsp;<span style='color: #57609A; font-family: monospace; font-size: 11px;'>[%1]</span>").arg(error.code);
 
-                // Аккуратная светлая верстка
                 QString htmlTooltip = QString(
                                           "<div style='background-color: #FFFFFF; color: #1F2328; border: 1px solid #D0D7DE; "
-                                          "border-radius: 4px; padding: 6px 10px; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Helvetica, Arial, sans-serif; font-size: 12px;'>"
-                                          "  <div style='margin-bottom: 4px;'>"
-                                          "    <span style='background-color: %1; color: %2; font-size: 10px; font-weight: bold; padding: 1px 5px; border-radius: 3px;'>"
-                                          "      %3"
-                                          "    </span>"
-                                          "    %4"
-                                          "  </div>"
-                                          "  <div style='color: #24292F; line-height: 135%; margin-top: 3px;'>"
-                                          "    %5"
-                                          "  </div>"
+                                          "border-radius: 4px; padding: 6px 10px; font-family: sans-serif; font-size: 12px;'>"
+                                          "<div style='margin-bottom: 4px;'>"
+                                          "<span style='background-color: %1; color: %2; font-size: 10px; font-weight: bold; padding: 1px 5px; border-radius: 3px;'>%3</span>%4"
+                                          "</div>"
+                                          "<div style='color: #24292F; line-height: 135%; margin-top: 3px;'>%5</div>"
                                           "</div>"
                                           ).arg(badgeBg, badgeColor, badgeText, codeTag, error.message.toHtmlEscaped());
 
-                // Получаем прямоугольник проблемного слова, чтобы тултип не дрожал
                 QRect targetRect = this->cursorRect(cursor);
-                targetRect.adjust(-2, -2, 2, 2);
-
-                QToolTip::showText(helpEvent->globalPos(), htmlTooltip, this, targetRect);
-
+                targetRect.adjust(-4, -4, 4, 4);
+                QToolTip::showText(helpEvent->globalPos(), htmlTooltip, this->viewport(), targetRect);
                 event->accept();
                 return true;
             }
@@ -3105,47 +3309,6 @@ void CodeEditor::showLspCompletionsInGui(const QJsonArray &completionsArray)
     }
 }
 
-void CodeEditor::drawLspErrorsInGui(const QList<CodeEditor::LspErrorData> &errors)
-{
-    QList<QTextEdit::ExtraSelection> newSelections;
-
-    for (const auto& error : errors) {
-        QTextEdit::ExtraSelection selection;
-        selection.format.setUnderlineColor(error.isError ? Qt::red : QColor(255, 165, 0));
-        selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-
-        QTextCursor cursor(this->document());
-        QTextBlock block = this->document()->findBlockByLineNumber(error.line);
-
-        if (block.isValid()) {
-            int blockLen = block.length(); // Фактическая длина строки в символах
-
-            int startChar = error.startChar;
-            int endChar = error.endChar;
-
-            // ЗАЩИТНЫЙ БАРЬЕР: Корректируем индексы под реальный размер строки, чтобы не было out of range!
-            if (startChar >= blockLen) startChar = qMax(0, blockLen - 2);
-            if (endChar > blockLen) endChar = blockLen - 1;
-            if (endChar <= startChar) endChar = startChar + 1;
-
-            int startPos = block.position() + startChar;
-            int endPos = block.position() + endChar;
-
-            cursor.setPosition(startPos);
-            cursor.setPosition(endPos, QTextCursor::KeepAnchor);
-            selection.cursor = cursor;
-            newSelections.append(selection);
-        }
-    }
-
-    // ИСПРАВЛЕНИЕ: Просто сохраняем новые ошибки в буфер класса БЕЗ блокировки сигналов
-    // и БЕЗ вызова highlightCurrentLine(). Ошибки нарисуются штатно при следующем движении каретки!
-    m_currentLspSelections = newSelections;
-
-    // Вместо highlightCurrentLine() делаем легкое обновление только для панели номеров строк,
-    // чтобы не дергать фокус ввода самого текста:
-    if (lineNumberArea) lineNumberArea->update();
-}
 
 void CodeEditor::formatSelectedPythonCode()
 {
@@ -3577,53 +3740,276 @@ void CodeEditor::updateExtraSelections()
 
     QList<QTextEdit::ExtraSelection> combinedSelections;
 
-    // -------------------------------------------------------------------------
-    // 1. СЛОЙ ТЕКУЩЕЙ СТРОКИ (Самый нижний фоновый слой)
-    // -------------------------------------------------------------------------
+    // 1. Подсветка текущей строки
     QTextEdit::ExtraSelection currentLine;
-
-    // Блёдно-голубой градиентный фон (в стиле JetBrains / PyCharm для светлой темы):
     QRect rect = cursorRect();
-    QLinearGradient gradient(0, rect.top(), this->viewport()->width(), rect.top());
-    gradient.setColorAt(0.0, QColor(232, 242, 254)); // Нежно-голубой #E8F2FE у номеров строк
-    gradient.setColorAt(0.6, QColor(245, 249, 255)); // Очень светлый оттенок в центре
-    gradient.setColorAt(1.0, QColor(255, 255, 255)); // Плавный уход в белый к правому краю
-
+    QLinearGradient gradient(0, rect.top(), this->viewport() ? this->viewport()->width() : 800, rect.top());
+    gradient.setColorAt(0.0, QColor(232, 242, 254));
+    gradient.setColorAt(0.6, QColor(245, 249, 255));
+    gradient.setColorAt(1.0, QColor(255, 255, 255));
     currentLine.format.setBackground(QBrush(gradient));
     currentLine.format.setProperty(QTextFormat::FullWidthSelection, true);
     currentLine.cursor = this->textCursor();
     currentLine.cursor.clearSelection();
     combinedSelections.append(currentLine);
 
-    // -------------------------------------------------------------------------
-    // 2. СЛОЙ ПОИСКА (Ctrl+F)
-    // -------------------------------------------------------------------------
+    // 2. Поиск и отладка
     combinedSelections.append(m_searchSelections);
-
-    // -------------------------------------------------------------------------
-    // 3. СЛОЙ ОТЛАДКИ (Breakpoints / Current Execution Line)
-    // -------------------------------------------------------------------------
     combinedSelections.append(m_debugSelections);
 
-    // -------------------------------------------------------------------------
-    // 4. СЛОЙ ПАРНЫХ СКОБОК
-    // -------------------------------------------------------------------------
+    // 3. Парные скобки
     combinedSelections.append(m_bracketSelections);
 
-    // -------------------------------------------------------------------------
-    // 5. СЛОЙ LSP-ДИАГНОСТИКИ (Верхний слой — красные волнистые линии)
-    // -------------------------------------------------------------------------
-    // Накладывается поверх всех фонов, чтобы ошибки всегда были видны
+    // 4. Ошибки LSP (добавляем маркеры напрямую)
     combinedSelections.append(m_lspDiagnosticSelections);
 
-    // -------------------------------------------------------------------------
-    // ПРИМЕНЕНИЕ И МГНОВЕННЫЙ РЕНДЕР
-    // -------------------------------------------------------------------------
+    // Применение к документу
     this->setExtraSelections(combinedSelections);
+}
 
-    // КРИТИЧНО: Форсируем перерисовку viewport прямо сейчас!
-    // Не ждем события клика мыши, смены фокуса или сдвига курсора.
-    if (this->viewport()) {
-        this->viewport()->repaint();
+void CodeEditor::setDiagnostics(const std::vector<DiagnosticIssue>& issues) {
+    if (m_errorOverlay) {
+        m_errorOverlay->updateData(issues);
+        updateOverlayPosition();
     }
+}
+
+void CodeEditor::updateOverlayPosition()
+{
+    if (!m_errorOverlay) return;
+
+    // 1. Принудительно пересчитываем геометрию оверлея под актуальный текст
+    m_errorOverlay->adjustSize();
+
+    // 2. Определяем ширину правой зоны (миникарта + полоса прокрутки)
+    int minimapWidth = 0;
+    QWidget *minimap = this->findChild<QWidget*>("miniMapWidget"); // или ваш указатель на миникарту
+    if (minimap && minimap->isVisible()) {
+        minimapWidth = minimap->width();
+    } else {
+        // Если миникарта встроена в правое поле редактора
+        minimapWidth = 120;
+    }
+
+    // 3. Учитываем скроллбар, если он виден
+    int scrollbarWidth = 0;
+    if (this->verticalScrollBar() && this->verticalScrollBar()->isVisible()) {
+        scrollbarWidth = this->verticalScrollBar()->width();
+    }
+
+    // Фиксированный отступ слева от миникарты (10-15 px)
+    const int marginFromMinimap = 15;
+    const int topMargin = 8;
+
+    // Правый край виджета фиксируется строго перед миникартой
+    int rightEdge = this->width() - minimapWidth - scrollbarWidth - marginFromMinimap;
+    int targetX = rightEdge - m_errorOverlay->width();
+
+    // 4. Устанавливаем координаты
+    m_errorOverlay->move(targetX, topMargin);
+    m_errorOverlay->raise(); // Всегда поверх текста
+}
+
+void CodeEditor::moveCursorToLineAndColumn(int line, int column) {
+    QTextBlock block = this->document()->findBlockByNumber(line);
+    if (block.isValid()) {
+        QTextCursor cursor(block);
+        cursor.movePosition(QTextCursor::Right, QTextCursor::MoveAnchor, column);
+        this->setTextCursor(cursor);
+        this->ensureCursorVisible();
+
+        // СБРОС ГОРИЗОНТАЛЬНОГО СКРОЛЛА:
+        // Возвращает текст к левому краю, чтобы "def ..." не обрезалось
+        if (this->horizontalScrollBar()) {
+            this->horizontalScrollBar()->setValue(0);
+        }
+
+        this->setFocus();
+    }
+}
+
+void CodeEditor::feedLspData(const QByteArray &data)
+{
+    // Дописываем новые данные в локальный буфер редактора
+    m_lspBuffer.append(data);
+
+    // Запускаем штатный парсинг пакетов JSON-RPC
+    while (true)
+    {
+        int contentLengthIndex = m_lspBuffer.indexOf("Content-Length:");
+        if (contentLengthIndex == -1) break;
+
+        int jsonStartIndex = m_lspBuffer.indexOf("\r\n\r\n", contentLengthIndex);
+        int headerDelimiterLength = 4;
+        if (jsonStartIndex == -1) {
+            jsonStartIndex = m_lspBuffer.indexOf("\n\n", contentLengthIndex);
+            headerDelimiterLength = 2;
+        }
+        if (jsonStartIndex == -1) break;
+
+        int headerLengthOffset = contentLengthIndex + 15;
+        QByteArray lengthString = m_lspBuffer.mid(headerLengthOffset, jsonStartIndex - headerLengthOffset).trimmed();
+        int expectedJsonLength = lengthString.toInt();
+
+        int totalPacketLength = jsonStartIndex + headerDelimiterLength + expectedJsonLength;
+        if (m_lspBuffer.size() < totalPacketLength) {
+            break; // Ждем долетания остатка пакета
+        }
+
+        int pureJsonStart = jsonStartIndex + headerDelimiterLength;
+        QByteArray cleanJsonData = m_lspBuffer.mid(pureJsonStart, expectedJsonLength);
+        m_lspBuffer.remove(0, totalPacketLength);
+
+        // Разбор пакета (поток или прямой вызов)
+        QJsonParseError parseError;
+        QJsonDocument doc = QJsonDocument::fromJson(cleanJsonData, &parseError);
+        if (parseError.error != QJsonParseError::NoError || doc.isNull()) {
+            continue;
+        }
+
+        QJsonObject root = doc.object();
+        QString method = root.value("method").toString();
+
+        // СЦЕНАРИЙ: Пакет диагностики от Pylsp
+        if (method == "textDocument/publishDiagnostics")
+        {
+            QJsonObject params = root.value("params").toObject();
+            QJsonArray diagnostics = params.value("diagnostics").toArray();
+            QList<QTextEdit::ExtraSelection> newSelections;
+
+            for (int i = 0; i < diagnostics.size(); ++i) {
+                QJsonObject diagObj = diagnostics[i].toObject();
+                QJsonObject range = diagObj.value("range").toObject();
+                QJsonObject start = range.value("start").toObject();
+                QJsonObject end = range.value("end").toObject();
+
+                int startLine = start.value("line").toInt();
+                int startChar = start.value("character").toInt();
+                int endChar = end.value("character").toInt();
+                int severity = diagObj.value("severity").toInt(1);
+                QString message = diagObj.value("message").toString();
+
+                QTextBlock block = this->document()->findBlockByLineNumber(startLine);
+                if (block.isValid()) {
+                    int docTotalChars = this->document()->characterCount();
+                    int startPos = block.position() + startChar;
+                    int endPos = block.position() + endChar;
+
+                    if (startPos < 0) startPos = 0;
+                    if (endPos >= docTotalChars) endPos = docTotalChars - 1;
+                    if (startPos > endPos) std::swap(startPos, endPos);
+
+                    if (startPos >= 0 && endPos <= docTotalChars && startPos <= endPos) {
+                        QTextEdit::ExtraSelection selection;
+                        selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+                        selection.format.setUnderlineColor(severity == 1 ? Qt::red : QColor(255, 165, 0));
+                        selection.format.setToolTip(message); // ВАЖНО для всплывающих карточек
+
+                        QTextCursor cursor(this->document());
+                        cursor.setPosition(startPos);
+                        cursor.setPosition(endPos, QTextCursor::KeepAnchor);
+                        selection.cursor = cursor;
+                        newSelections.append(selection);
+                    }
+                }
+            }
+
+            // Применяем маркеры в GUI-потоке
+            QMetaObject::invokeMethod(this, [this, newSelections]() {
+                this->applySelectionsFromLsp(newSelections);
+            }, Qt::QueuedConnection);
+        }
+    }
+}
+
+void CodeEditor::setAllLspDiagnostics(const QJsonArray &diagnosticsArray)
+{
+    QList<QTextEdit::ExtraSelection> newSelections;
+    std::vector<DiagnosticIssue> overlayIssues;
+
+    Neuro_programm::globalLspErrors.clear();
+    CodeEditor::currentLspErrors.clear();
+
+    int docTotalChars = this->document() ? this->document()->characterCount() : 0;
+    if (docTotalChars <= 0) return;
+
+    for (int i = 0; i < diagnosticsArray.size(); ++i) {
+        QJsonObject diagObj = diagnosticsArray[i].toObject();
+        QJsonObject range = diagObj.value("range").toObject();
+        QJsonObject start = range.value("start").toObject();
+        QJsonObject end = range.value("end").toObject();
+
+        int startLine = start.value("line").toInt();
+        int startChar = start.value("character").toInt();
+        int endLine = end.value("line").toInt();
+        int endChar = end.value("character").toInt();
+        int severity = diagObj.value("severity").toInt(1); // 1 = Error, 2 = Warning
+        QString message = diagObj.value("message").toString();
+        QString code = diagObj.value("code").toVariant().toString();
+
+        QTextBlock startBlock = this->document()->findBlockByLineNumber(startLine);
+        QTextBlock endBlock = this->document()->findBlockByLineNumber(endLine);
+
+        if (startBlock.isValid() && endBlock.isValid()) {
+            int startPos = startBlock.position() + startChar;
+            int endPos = endBlock.position() + endChar;
+
+            // Защита границ
+            if (startPos < 0) startPos = 0;
+            if (endPos >= docTotalChars) endPos = docTotalChars - 1;
+            if (startPos >= endPos) {
+                // Если диапазон схлопнут в 0 (на конце строки), подчеркиваем минимум 1 символ
+                if (startPos > 0) startPos--;
+                else endPos++;
+            }
+
+            // 1. Создаем графическое выделение (волнистую линию)
+            QTextEdit::ExtraSelection sel;
+            sel.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+            sel.format.setUnderlineColor(severity == 1 ? Qt::red : QColor(255, 165, 0));
+            sel.format.setToolTip(message);
+
+            QTextCursor cursor(this->document());
+            cursor.setPosition(startPos);
+            cursor.setPosition(endPos, QTextCursor::KeepAnchor);
+            sel.cursor = cursor;
+
+            newSelections.append(sel);
+
+            // 2. Добавляем в список для плавающего виджета
+            DiagnosticIssue issue;
+            issue.line = startLine;
+            issue.column = startChar;
+            issue.message = message;
+            issue.isError = (severity == 1);
+            overlayIssues.push_back(issue);
+
+            // 3. Добавляем в глобальный кэш для ToolTip карточек
+            Neuro_programm::LspErrorData gData;
+            gData.line = startLine;
+            gData.startChar = startChar;
+            gData.endChar = endChar;
+            gData.message = message;
+            gData.isError = (severity == 1);
+            gData.code = code;
+            Neuro_programm::globalLspErrors.append(gData);
+        }
+    }
+
+    // Сохраняем ВСЕ накопленные выделения в буфер
+    m_currentLspSelections = newSelections;
+    m_lspDiagnosticSelections = newSelections;
+
+    // Обновляем оверлей-счетчик всеми найденными ошибками
+    if (this->m_errorOverlay) {
+        this->m_errorOverlay->updateData(overlayIssues);
+        this->updateOverlayPosition();
+    }
+
+    if (lineNumberArea) {
+        lineNumberArea->update();
+    }
+
+    // Принудительно отдаем полный массив всех ошибок в отрисовщик Qt
+    this->updateExtraSelections();
 }
