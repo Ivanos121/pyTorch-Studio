@@ -144,6 +144,7 @@ set(PROJECT_SOURCES
 
     # Файлы ресурсов (.qrc)
     src/resources.qrc
+    src/overviewscrollbar.h src/overviewscrollbar.cpp
 )
 
 # Передаем абсолютный путь к исходникам текущего компьютера в компилятор C++

@@ -5047,7 +5047,11 @@ QCPLayoutElement *QCPLayoutInset::elementAt(int index) const
 /* inherits documentation from base class */
 QCPLayoutElement *QCPLayoutInset::takeAt(int index)
 {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  if (QCPLayoutElement *el = (index >= 0 && index < mElements.size() ? mElements.at(index) : nullptr))
+#else
   if (QCPLayoutElement *el = elementAt(index))
+#endif
   {
     releaseElement(el);
     mElements.removeAt(index);
@@ -6722,8 +6726,19 @@ QString QCPAxisTickerDateTime::getTickLabel(double tick, const QLocale &locale, 
 # if QT_VERSION >= QT_VERSION_CHECK(5, 2, 0)
   if (mDateTimeSpec == Qt::TimeZone)
     return locale.toString(keyToDateTime(tick).toTimeZone(mTimeZone), mDateTimeFormat);
-  else
-    return locale.toString(keyToDateTime(tick).toTimeSpec(mDateTimeSpec), mDateTimeFormat);
+#  if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  {
+    const QDateTime dt = keyToDateTime(tick);
+    QTimeZone zone(QTimeZone::LocalTime);
+    if (mDateTimeSpec == Qt::UTC)
+      zone = QTimeZone(QTimeZone::UTC);
+    else if (mDateTimeSpec == Qt::OffsetFromUTC)
+      zone = QTimeZone::fromSecondsAheadOfUtc(dt.offsetFromUtc());
+    return locale.toString(dt.toTimeZone(zone), mDateTimeFormat);
+  }
+#  else
+  return locale.toString(keyToDateTime(tick).toTimeSpec(mDateTimeSpec), mDateTimeFormat);
+#  endif
 # else
   return locale.toString(keyToDateTime(tick).toTimeSpec(mDateTimeSpec), mDateTimeFormat);
 # endif
@@ -6827,8 +6842,17 @@ double QCPAxisTickerDateTime::dateTimeToKey(const QDate &date, Qt::TimeSpec time
   return QDateTime(date, QTime(0, 0), timeSpec).toTime_t();
 # elif QT_VERSION < QT_VERSION_CHECK(5, 14, 0)
   return QDateTime(date, QTime(0, 0), timeSpec).toMSecsSinceEpoch()/1000.0;
-# else
+# elif QT_VERSION < QT_VERSION_CHECK(6, 9, 0)
   return date.startOfDay(timeSpec).toMSecsSinceEpoch()/1000.0;
+# else
+  QTimeZone zone(QTimeZone::LocalTime);
+  if (timeSpec == Qt::UTC)
+    zone = QTimeZone(QTimeZone::UTC);
+  else if (timeSpec == Qt::LocalTime)
+    zone = QTimeZone(QTimeZone::LocalTime);
+  else
+    zone = QTimeZone(QTimeZone::LocalTime); // OffsetFromUTC is not representable without an explicit offset in this API
+  return date.startOfDay(zone).toMSecsSinceEpoch()/1000.0;
 # endif
 }
 /* end of 'src/axis/axistickerdatetime.cpp' */
@@ -7059,6 +7083,10 @@ QString QCPAxisTickerTime::getTickLabel(double tick, const QLocale &locale, QCha
   QString result = mTimeFormat;
   for (int i = mSmallestUnit; i <= mBiggestUnit; ++i)
   {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    if (i < tuMilliseconds || i > tuDays)
+      continue;
+#endif
     TimeUnit iUnit = static_cast<TimeUnit>(i);
     replaceUnit(result, iUnit, qRound(iUnit == mBiggestUnit ? restValues[iUnit] : values[iUnit]));
   }
@@ -7389,6 +7417,17 @@ QVector<double> QCPAxisTickerText::createTickVector(double tickStep, const QCPRa
   if (mTicks.isEmpty())
     return result;
   
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  QMap<double, QString>::const_iterator start = mTicks.cbegin();
+  start = mTicks.lowerBound(range.lower);
+  QMap<double, QString>::const_iterator end = mTicks.cend();
+  end = mTicks.upperBound(range.upper);
+  // this method should try to give one tick outside of range so proper subticks can be generated:
+  if (start != mTicks.cbegin()) --start;
+  if (end != mTicks.cend()) ++end;
+  for (QMap<double, QString>::const_iterator it = start; it != end; ++it)
+    result.append(it.key());
+#else
   QMap<double, QString>::const_iterator start = mTicks.lowerBound(range.lower);
   QMap<double, QString>::const_iterator end = mTicks.upperBound(range.upper);
   // this method should try to give one tick outside of range so proper subticks can be generated:
@@ -7396,6 +7435,7 @@ QVector<double> QCPAxisTickerText::createTickVector(double tickStep, const QCPRa
   if (end != mTicks.constEnd()) ++end;
   for (QMap<double, QString>::const_iterator it = start; it != end; ++it)
     result.append(it.key());
+#endif
   
   return result;
 }
@@ -7618,10 +7658,17 @@ QString QCPAxisTickerPi::fractionToString(int numerator, int denominator) const
             .arg(denominator);
       } else if (mFractionStyle == fsUnicodeFractions)
       {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+        return QString(QLatin1String("%1%2%3"))
+            .arg(sign == -1 ? QLatin1String("-") : QLatin1String(""),
+                 integerPart > 0 ? QString::number(integerPart) : QLatin1String(""),
+                 unicodeFraction(remainder, denominator));
+#else
         return QString(QLatin1String("%1%2%3"))
             .arg(sign == -1 ? QLatin1String("-") : QLatin1String(""))
             .arg(integerPart > 0 ? QString::number(integerPart) : QLatin1String(""))
             .arg(unicodeFraction(remainder, denominator));
+#endif
       }
     }
   }
@@ -12050,12 +12097,20 @@ QCPItemAnchor::QCPItemAnchor(QCustomPlot *parentPlot, QCPAbstractItem *parentIte
 QCPItemAnchor::~QCPItemAnchor()
 {
   // unregister as parent at children:
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  for (QCPItemPosition *child : mChildrenX)
+#else
   foreach (QCPItemPosition *child, mChildrenX.values())
+#endif
   {
     if (child->parentAnchorX() == this)
       child->setParentAnchorX(nullptr); // this acts back on this anchor and child removes itself from mChildrenX
   }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  for (QCPItemPosition *child : mChildrenY)
+#else
   foreach (QCPItemPosition *child, mChildrenY.values())
+#endif
   {
     if (child->parentAnchorY() == this)
       child->setParentAnchorY(nullptr); // this acts back on this anchor and child removes itself from mChildrenY
@@ -12229,12 +12284,20 @@ QCPItemPosition::~QCPItemPosition()
   // unregister as parent at children:
   // Note: this is done in ~QCPItemAnchor again, but it's important QCPItemPosition does it itself, because only then
   //       the setParentAnchor(0) call the correct QCPItemPosition::pixelPosition function instead of QCPItemAnchor::pixelPosition
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  for (QCPItemPosition *child : mChildrenX)
+#else
   foreach (QCPItemPosition *child, mChildrenX.values())
+#endif
   {
     if (child->parentAnchorX() == this)
       child->setParentAnchorX(nullptr); // this acts back on this anchor and child removes itself from mChildrenX
   }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  for (QCPItemPosition *child : mChildrenY)
+#else
   foreach (QCPItemPosition *child, mChildrenY.values())
+#endif
   {
     if (child->parentAnchorY() == this)
       child->setParentAnchorY(nullptr); // this acts back on this anchor and child removes itself from mChildrenY
@@ -20619,7 +20682,16 @@ void QCPColorScaleAxisRectPrivate::draw(QCPPainter *painter)
     mirrorVert = mParentColorScale->mColorAxis.data()->rangeReversed() && (mParentColorScale->type() == QCPAxis::atLeft || mParentColorScale->type() == QCPAxis::atRight);
   }
   
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  Qt::Orientations orient;
+  if (mirrorHorz)
+    orient |= Qt::Horizontal;
+  if (mirrorVert)
+    orient |= Qt::Vertical;
+  painter->drawImage(rect().adjusted(0, -1, 0, -1), mGradientImage.flipped(orient));
+#else
   painter->drawImage(rect().adjusted(0, -1, 0, -1), mGradientImage.mirrored(mirrorHorz, mirrorVert));
+#endif
   QCPAxisRect::draw(painter);
 }
 
@@ -25898,8 +25970,13 @@ QCPColorMapData &QCPColorMapData::operator=(const QCPColorMapData &other)
     if (!isEmpty())
     {
       memcpy(mData, other.mData, sizeof(mData[0])*size_t(keySize*valueSize));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+      if (mAlpha && other.mAlpha)
+        memcpy(mAlpha, other.mAlpha, sizeof(mAlpha[0])*size_t(keySize*valueSize));
+#else
       if (mAlpha)
         memcpy(mAlpha, other.mAlpha, sizeof(mAlpha[0])*size_t(keySize*valueSize));
+#endif
     }
     mDataBounds = other.mDataBounds;
     mDataModified = true;
@@ -26657,7 +26734,16 @@ void QCPColorMap::updateLegendIcon(Qt::TransformationMode transformMode, const Q
   {
     bool mirrorX = (keyAxis()->orientation() == Qt::Horizontal ? keyAxis() : valueAxis())->rangeReversed();
     bool mirrorY = (valueAxis()->orientation() == Qt::Vertical ? valueAxis() : keyAxis())->rangeReversed();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    Qt::Orientations orient;
+    if (mirrorX)
+      orient |= Qt::Horizontal;
+    if (mirrorY)
+      orient |= Qt::Vertical;
+    mLegendIcon = QPixmap::fromImage(mMapImage.flipped(orient)).scaled(thumbSize, Qt::KeepAspectRatio, transformMode);
+#else
     mLegendIcon = QPixmap::fromImage(mMapImage.mirrored(mirrorX, mirrorY)).scaled(thumbSize, Qt::KeepAspectRatio, transformMode);
+#endif
   }
 }
 
@@ -26885,7 +26971,16 @@ void QCPColorMap::draw(QCPPainter *painter)
                                   coordsToPixels(mMapData->keyRange().upper, mMapData->valueRange().upper)).normalized();
     localPainter->setClipRect(tightClipRect, Qt::IntersectClip);
   }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+  Qt::Orientations orient;
+  if (mirrorX)
+    orient |= Qt::Horizontal;
+  if (mirrorY)
+    orient |= Qt::Vertical;
+  localPainter->drawImage(imageRect, mMapImage.flipped(orient));
+#else
   localPainter->drawImage(imageRect, mMapImage.mirrored(mirrorX, mirrorY));
+#endif
   if (mTightBoundary)
     localPainter->setClipRegion(clipBackup);
   localPainter->setRenderHint(QPainter::SmoothPixmapTransform, smoothBackup);
@@ -30310,7 +30405,18 @@ void QCPItemPixmap::updateScaledPixmap(QRect finalRect, bool flipHorz, bool flip
     {
       mScaledPixmap = mPixmap.scaled(finalRect.size()*devicePixelRatio, mAspectRatioMode, mTransformationMode);
       if (flipHorz || flipVert)
+      {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+        Qt::Orientations orient;
+        if (flipHorz)
+          orient |= Qt::Horizontal;
+        if (flipVert)
+          orient |= Qt::Vertical;
+        mScaledPixmap = QPixmap::fromImage(mScaledPixmap.toImage().flipped(orient));
+#else
         mScaledPixmap = QPixmap::fromImage(mScaledPixmap.toImage().mirrored(flipHorz, flipVert));
+#endif
+      }
 #ifdef QCP_DEVICEPIXELRATIO_SUPPORTED
       mScaledPixmap.setDevicePixelRatio(devicePixelRatio);
 #endif
@@ -35471,14 +35577,22 @@ void QCPPolarGraph::getOptimizedLineData(QVector<QCPGraphData> *lineData, const 
   // to make fill not erratic, add last point normally if it was outside visible circle:
   if (aboveRange)
   {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    if (!reversed)
+#else
     aboveRange = false;
     if (!reversed)
+#endif
       lineData->append(*(it-1)); // just entered from above, draw previous point so entry angle is correct (if above means outer, so if not reversed axis)
   }
   if (belowRange)
   {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    if (reversed)
+#else
     belowRange = false;
     if (reversed)
+#endif
       lineData->append(*(it-1)); // just entered from below, draw previous point so entry angle is correct (if below means outer, so if reversed axis)
   }
 }

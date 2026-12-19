@@ -29,6 +29,8 @@ Search::Search(QWidget *parent)
     ui->lineEditSearch->setClearButtonEnabled(true);
     ui->lineEditReplace->setClearButtonEnabled(true);
 
+
+
 }
 
 // Также добавим геттер для получения текста из поля ввода

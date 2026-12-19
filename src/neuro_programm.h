@@ -221,6 +221,14 @@ private:
     void syncDocumentManagerUi();
     void createAndOpenGeneratedScript(const QString &codeContent);
     void clearDebugExecutionMarker();
+    void attachOverviewScrollBar(CodeEditor *editor);
+    void updateOverviewMarkers(CodeEditor *editor);
+    void highlightSelectionOccurrences(CodeEditor *editor);
+    QMap<CodeEditor*, QList<int>> m_searchMarkerLines;
+    QMap<CodeEditor*, QList<int>> m_selectionMarkerLines;
+    void setupCompactSearchPanel();
+    void openSearchInActivePane();
+    QPointer<CodeEditor> m_activeEditor;
 
 private slots:
     void onFileDoubleClicked(const QModelIndex &index);
