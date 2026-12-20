@@ -528,6 +528,36 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
 
     //     this->applySelectionsFromLsp(testSelections);
     // });
+
+    // Включаем горизонтальную прокрутку без переноса строк для ВСЕХ экземпляров CodeEditor (и слева, и справа)
+    this->setLineWrapMode(QPlainTextEdit::NoWrap);
+    this->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+
+    if (this->horizontalScrollBar()) {
+        this->horizontalScrollBar()->setStyleSheet(QStringLiteral(
+            "QScrollBar:horizontal {"
+            "  height: 10px;"
+            "  background: #f6f8fa;"
+            "  border-top: 1px solid #e1e4e8;"
+            "  margin: 0px;"
+            "}"
+            "QScrollBar::handle:horizontal {"
+            "  background: rgba(110, 120, 135, 95);"
+            "  min-width: 24px;"
+            "  border-radius: 3px;"
+            "  margin: 2px;"
+            "}"
+            "QScrollBar::handle:horizontal:hover {"
+            "  background: rgba(110, 120, 135, 160);"
+            "}"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {"
+            "  width: 0px;"
+            "}"
+            "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {"
+            "  background: none;"
+            "}"
+            ));
+    }
 }
 
 CodeEditor::~CodeEditor()
@@ -638,21 +668,8 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
         m_stickyScrollWidget->updateGeometrySize();
     }
 
-    // =========================================================================
-    // ПОЗИЦИОНИРОВАНИЕ ПАНЕЛИ ОШИБОК (ErrorOverlayWidget)
-    // =========================================================================
-    if (this->m_errorOverlay != nullptr) {
-        // Определяем ширину вертикального скроллбара, чтобы виджет его не перекрывал
-        int scrollbarWidth = this->verticalScrollBar()->isVisible() ? this->verticalScrollBar()->width() : 0;
-
-        // Дополнительно учитываем ширину миникарты (mWidth), так как она прижата к правому краю
-        int rightOffset = mWidth + scrollbarWidth + 10; // 10px — аккуратный отступ от миникарты
-
-        int x = this->width() - m_errorOverlay->width() - rightOffset;
-        int y = 10; // 10px — отступ сверху окна редактора (или под sticky scroll, если нужно)
-
-        m_errorOverlay->move(x, y);
-    }
+    // Единое позиционирование панели ошибок (учитывает видимость миникарты и скроллбар)
+    this->updateOverlayPosition();
 
     isResizing = false;
 }
@@ -2462,8 +2479,15 @@ bool CodeEditor::event(QEvent *event)
         int mouseLine = cursor.blockNumber();
         int mouseChar = cursor.positionInBlock();
 
-        // ШАГ 1: Поиск ошибки под курсором мыши
-        for (const auto& error : std::as_const(Neuro_programm::globalLspErrors))
+        // Определяем путь файла, открытого именно в ЭТОМ редакторе (работает и слева, и справа в сплите)
+        QString edPath = this->currentFilePath.isEmpty() ? this->objectName() : this->currentFilePath;
+        if (edPath.isEmpty() && this->parentWidget()) {
+            edPath = this->parentWidget()->objectName();
+        }
+
+        // ШАГ 1: Поиск ошибки под курсором мыши в персональном кэше ЭТОГО файла
+        const QList<Neuro_programm::LspErrorData> fileErrors = Neuro_programm::getCachedErrorsForFile(edPath);
+        for (const auto& error : fileErrors)
         {
             // Проверяем строку и вхождение курсора в диапазон ошибки
             if (error.line == mouseLine && mouseChar >= error.startChar && mouseChar <= qMax(error.startChar + 1, error.endChar))
@@ -2496,7 +2520,7 @@ bool CodeEditor::event(QEvent *event)
         // ---------------------------------------------------------------------
         // ШАГ 2: ХОВЕР-ЗАПРОС СВЕДЕНИЙ О МЕТОДЕ / ТИПЕ
         // ---------------------------------------------------------------------
-        if (Neuro_programm::self)
+        if (Neuro_programm::self && !edPath.isEmpty())
         {
             qint64 lastHoverTime = this->property("lastHoverSentTime").toLongLong();
             qint64 currentTime = QDateTime::currentMSecsSinceEpoch();
@@ -2509,13 +2533,8 @@ bool CodeEditor::event(QEvent *event)
 
             QJsonObject params;
             QJsonObject textDocument;
-            QString realActivePath = this->objectName();
-            if (realActivePath.isEmpty() && this->parentWidget()) {
-                realActivePath = this->parentWidget()->objectName();
-            }
-            if (realActivePath.isEmpty()) return QPlainTextEdit::event(event);
-
-            textDocument["uri"] = QUrl::fromLocalFile(realActivePath).toString();
+            QString cleanPath = QDir::fromNativeSeparators(edPath);
+            textDocument["uri"] = QUrl::fromLocalFile(cleanPath).toString();
             params["textDocument"] = textDocument;
 
             QTextCursor wordCursor = cursor;
@@ -3781,33 +3800,29 @@ void CodeEditor::updateOverlayPosition()
     // 1. Принудительно пересчитываем геометрию оверлея под актуальный текст
     m_errorOverlay->adjustSize();
 
-    // 2. Определяем ширину правой зоны (миникарта + полоса прокрутки)
+    // 2. Учитываем ширину миникарты ТОЛЬКО если она реально существует и видима на экране
     int minimapWidth = 0;
-    QWidget *minimap = this->findChild<QWidget*>("miniMapWidget"); // или ваш указатель на миникарту
-    if (minimap && minimap->isVisible()) {
-        minimapWidth = minimap->width();
-    } else {
-        // Если миникарта встроена в правое поле редактора
-        minimapWidth = 120;
+    if (this->minimapArea && this->minimapArea->isVisible()) {
+        minimapWidth = this->minimapArea->width();
     }
 
-    // 3. Учитываем скроллбар, если он виден
+    // 3. Учитываем вертикальный скроллбар (OverviewScrollBar), если он виден
     int scrollbarWidth = 0;
     if (this->verticalScrollBar() && this->verticalScrollBar()->isVisible()) {
         scrollbarWidth = this->verticalScrollBar()->width();
     }
 
-    // Фиксированный отступ слева от миникарты (10-15 px)
-    const int marginFromMinimap = 15;
+    // Фиксированный отступ слева от миникарты или скроллбара
+    const int marginRight = 12;
     const int topMargin = 8;
 
-    // Правый край виджета фиксируется строго перед миникартой
-    int rightEdge = this->width() - minimapWidth - scrollbarWidth - marginFromMinimap;
-    int targetX = rightEdge - m_errorOverlay->width();
+    // Правый край плашки фиксируется строго перед миникартой (или перед скроллбаром в сплит-режиме)
+    int rightEdge = this->width() - minimapWidth - scrollbarWidth - marginRight;
+    int targetX = qMax(8, rightEdge - m_errorOverlay->width());
 
-    // 4. Устанавливаем координаты
+    // 4. Устанавливаем координаты и поднимаем поверх текста
     m_errorOverlay->move(targetX, topMargin);
-    m_errorOverlay->raise(); // Всегда поверх текста
+    m_errorOverlay->raise();
 }
 
 void CodeEditor::moveCursorToLineAndColumn(int line, int column) {

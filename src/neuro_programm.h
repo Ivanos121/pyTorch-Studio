@@ -132,7 +132,7 @@ public:
     void onReadFlash();
     void startFlashWritingProcess();
     void registerNewOpenDocument(const QString& objectName, int stackedWidgetIndex);
-
+    static QList<LspErrorData> getCachedErrorsForFile(const QString &filePath);
 
 public slots:
     void updateJediStatusText(const QString &message, bool isError);
@@ -177,7 +177,7 @@ protected slots:
     bool unarchiveProject(const QString &archivePath, const QString &targetExtractDir);
 
 private:
-    CodeEditor *rightEditor;
+    QPointer<CodeEditor> rightEditor;
     PipManagerPage *pipManagerPage;
     bool hasPythonCrashOccurred;
     bool bootstrapProjectStructure(const QString &rootPath);
@@ -227,8 +227,16 @@ private:
     QMap<CodeEditor*, QList<int>> m_searchMarkerLines;
     QMap<CodeEditor*, QList<int>> m_selectionMarkerLines;
     void setupCompactSearchPanel();
-    void openSearchInActivePane();
     QPointer<CodeEditor> m_activeEditor;
+    void relocateSearchPanelToActiveEditor(bool focusInput = false);
+    void updateSearchPanelMode(bool compact);
+    struct CachedFileDiagnostics {
+        QList<QTextEdit::ExtraSelection> selections;
+        std::vector<DiagnosticIssue> overlayIssues;
+        QList<LspErrorData> rawErrors;
+    };
+    QMap<QString, CachedFileDiagnostics> m_diagnosticsCache;
+    void applyDiagnosticsToEditor(CodeEditor *editor, const QString &filePath);
 
 private slots:
     void onFileDoubleClicked(const QModelIndex &index);

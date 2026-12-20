@@ -584,6 +584,7 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 this->linterDebounceTimer->start(1000);
             }
         });
+        this->relocateSearchPanelToActiveEditor(false);
     });
 
     ui->centralStackedWidget->setCurrentIndex(0);
@@ -1493,6 +1494,14 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                     // 3. Подготовка контейнера правой панели
                     ui->widgetRightCharts->setVisible(true);
+                    if (ui->search_panel && ui->search_panel->parentWidget() == ui->widgetRightCharts) {
+                        ui->search_panel->hide();
+                        ui->search_panel->setParent(this);
+                    }
+                    if (this->rightEditor) {
+                        this->rightEditor->deleteLater();
+                        this->rightEditor = nullptr;
+                    }
                     if (ui->widgetRightCharts->layout()) {
                         QLayoutItem *child;
                         while ((child = ui->widgetRightCharts->layout()->takeAt(0)) != nullptr) {
@@ -1508,6 +1517,11 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                     // Создание правого редактора с идентичным шрифтом и настройками[cite: 83, 167]
                     this->rightEditor = new CodeEditor(ui->widgetRightCharts);
+                    this->rightEditor->setMouseTracking(true);
+                    if (this->rightEditor->viewport()) {
+                        this->rightEditor->viewport()->setMouseTracking(true);
+                    }
+
                     this->attachOverviewScrollBar(this->rightEditor);
                     this->rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor"));
                     this->rightEditor->setReadOnly(false);
@@ -1640,7 +1654,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         this->m_rightFileComboBox->blockSignals(false);
                     }
 
-                    connect(this->m_rightFileComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                    disconnect(this->m_rightFileComboBox,
+                               QOverload<int>::of(&QComboBox::currentIndexChanged),
+                               this, nullptr);
+
+                    connect(this->m_rightFileComboBox,
+                            QOverload<int>::of(&QComboBox::currentIndexChanged),
                             this, [this](int idx) {
                         if (!this->rightEditor || idx < 0) return;
                         QString targetPath = this->m_rightFileComboBox->itemData(idx).toString();
@@ -1649,9 +1668,20 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         QFile f(targetPath);
                         if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
                             QTextStream in(&f);
-                            this->rightEditor->setPlainText(in.readAll());
-                            this->rightEditor->setObjectName(targetPath);
+                            const QString content = in.readAll();
                             f.close();
+
+                            this->rightEditor->setPlainText(content);
+                            this->rightEditor->setObjectName(targetPath);
+
+                            // 1. Записываем путь в поле currentFilePath правого редактора (чтобы readLspResponse узнавал его)
+                            this->rightEditor->currentFilePath = targetPath;
+
+                            // 2. Мгновенно подгружаем уже закэшированные ошибки/варнинги (плашка + волны + скроллбар)
+                            this->applyDiagnosticsToEditor(this->rightEditor, targetPath);
+
+                            // 3. Отправляем файл в pylsp, чтобы получить свежую диагностику, если файл ещё не проверялся
+                            this->sendLspDidOpenForFile(targetPath, content);
                         }
                     });
 
@@ -1715,6 +1745,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                     applyEqualSplit();
                     QTimer::singleShot(0, this, applyEqualSplit);
+                    if (ui->search_panel && ui->search_panel->isVisible()) {
+                        this->relocateSearchPanelToActiveEditor(false);
+                    }
                 }
 
                 // -------------------------------------------------------------
@@ -1737,16 +1770,49 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         this->m_btnCloseLeftPane->setVisible(false);
                     }
 
-                    // 4. Очищаем правый редактор
+                    // // 4. Очищаем правый редактор
+                    // if (this->rightEditor) {
+                    //     this->rightEditor->deleteLater();
+                    //     this->rightEditor = nullptr;
+                    // }
+
+                    // // 5. Сворачиваем правую панель
+                    // ui->widgetRightCharts->setVisible(false);
+                    // ui->mainHorizontalSplitter->setSizes(QList<int>({this->width(), 0}));
+                    // ui->mainHorizontalSplitter->setCollapsible(0, false);
+
+                    // Запоминаем, была ли открыта панель поиска до закрытия сплита
+                    const bool wasSearchOpen = (ui->search_panel && ui->search_panel->isVisible());
+
+                    // Спасаем панель поиска, если она находилась в правой половине
+                    if (ui->search_panel && ui->search_panel->parentWidget() == ui->widgetRightCharts) {
+                        ui->search_panel->hide();
+                        ui->search_panel->setParent(this);
+                    }
+
+                    // 4. Очищаем правый редактор и его маркеры
                     if (this->rightEditor) {
+                        if (m_activeEditor == this->rightEditor) {
+                            m_activeEditor = nullptr;
+                        }
+                        m_searchMarkerLines.remove(this->rightEditor);
+                        m_selectionMarkerLines.remove(this->rightEditor);
                         this->rightEditor->deleteLater();
                         this->rightEditor = nullptr;
                     }
 
-                    // 5. Сворачиваем правую панель
+                    // 5. Сворачиваем правую панель и возвращаем левой полную ширину
                     ui->widgetRightCharts->setVisible(false);
+                    ui->centralStackedWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
                     ui->mainHorizontalSplitter->setSizes(QList<int>({this->width(), 0}));
                     ui->mainHorizontalSplitter->setCollapsible(0, false);
+
+                    // Разворачиваем панель поиска на всю ширину с полным набором кнопок и подписей
+                    if (wasSearchOpen) {
+                        ui->search_panel->setVisible(true);
+                        this->relocateSearchPanelToActiveEditor(false);
+                    }
+
                 }
             });
 
@@ -1886,9 +1952,13 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             if (!this->btnSearch->isChecked()) {
                 this->btnSearch->setChecked(true); // Запустит ваш готовый слот toggled(true)
             }
-        } else if (ui->search_panel) {
-            ui->search_panel->setVisible(true);
         }
+        // else if (ui->search_panel) {
+        //     ui->search_panel->setVisible(true);
+        // }
+
+        this->relocateSearchPanelToActiveEditor(true);
+
 
         // Сразу переводим фокус в поле ввода поиска
         if (ui->search_panel) {
@@ -2541,6 +2611,33 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     });
 
     // 2. Управление Поиском по коду
+    // connect(btnSearch, &QPushButton::toggled, this, [this, resetAllStatusButtons](bool checked) {
+    //     if (checked) {
+    //         resetAllStatusButtons();
+    //         btnSearch->blockSignals(true); btnSearch->setChecked(true); btnSearch->blockSignals(false);
+
+    //         if (panelOther) panelOther->setVisible(false);
+    //         if (ui->quickActionsList) ui->quickActionsList->setVisible(false);
+
+    //         if (ui->search_panel) {
+    //             ui->search_panel->setVisible(true);
+    //             if (mainVerticalSplitter) {
+    //                 int totalH = this->height();
+    //                 mainVerticalSplitter->setSizes(QList<int>({totalH - 150, 150}));
+    //             }
+    //             if (QLineEdit *searchInput = ui->search_panel->findChild<QLineEdit*>()) {
+    //                 searchInput->setFocus();
+    //                 searchInput->selectAll();
+    //             }
+    //         }
+    //     } else {
+    //         if (ui->search_panel) ui->search_panel->setVisible(false);
+    //         if (mainVerticalSplitter) {
+    //             mainVerticalSplitter->setSizes(QList<int>({this->height(), 0}));
+    //         }
+    //     }
+    // });
+
     connect(btnSearch, &QPushButton::toggled, this, [this, resetAllStatusButtons](bool checked) {
         if (checked) {
             resetAllStatusButtons();
@@ -2549,21 +2646,15 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             if (panelOther) panelOther->setVisible(false);
             if (ui->quickActionsList) ui->quickActionsList->setVisible(false);
 
-            if (ui->search_panel) {
-                ui->search_panel->setVisible(true);
-                if (mainVerticalSplitter) {
-                    int totalH = this->height();
-                    mainVerticalSplitter->setSizes(QList<int>({totalH - 150, 150}));
-                }
-                if (QLineEdit *searchInput = ui->search_panel->findChild<QLineEdit*>()) {
-                    searchInput->setFocus();
-                    searchInput->selectAll();
-                }
-            }
+            this->relocateSearchPanelToActiveEditor(true);
         } else {
-            if (ui->search_panel) ui->search_panel->setVisible(false);
-            if (mainVerticalSplitter) {
-                mainVerticalSplitter->setSizes(QList<int>({this->height(), 0}));
+            if (ui->search_panel) {
+                ui->search_panel->setVisible(false);
+                ui->search_panel->setParent(this);
+            }
+            if (CodeEditor *ed = getCurrentEditor()) {
+                m_searchMarkerLines.remove(ed);
+                highlightSelectionOccurrences(ed);
             }
         }
     });
@@ -6311,13 +6402,36 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         });
     }
 
-    setupCompactSearchPanel();
+    // Инициализируем панель поиска в полном режиме (со всеми кнопками и подписями)
+    this->updateSearchPanelMode(false);
 
+    // Отслеживаем активный редактор (левый в стеке или правый в сплите)
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget * /*old*/, QWidget *now) {
-        if (auto *ed = qobject_cast<CodeEditor*>(now)) {
-            m_activeEditor = ed;
+        if (!now) return;
+
+        // Находим CodeEditor, даже если фокус попал на его внутренний дочерний виджет
+        CodeEditor *ed = qobject_cast<CodeEditor*>(now);
+        if (!ed) {
+            QWidget *p = now->parentWidget();
+            while (p) {
+                if (auto *parentEd = qobject_cast<CodeEditor*>(p)) {
+                    ed = parentEd;
+                    break;
+                }
+                p = p->parentWidget();
+            }
+        }
+
+        if (ed && (ed == this->rightEditor || (ui->centralStackedWidget && ui->centralStackedWidget->isAncestorOf(ed)))) {
+            if (m_activeEditor != ed) {
+                m_activeEditor = ed;
+                if (ui->search_panel && ui->search_panel->isVisible()) {
+                    this->relocateSearchPanelToActiveEditor(false);
+                }
+            }
         }
     });
+
 
     edit_intfce();
     add_vars_debug();
@@ -6430,6 +6544,8 @@ void Neuro_programm::updateSplitButtonActivity()
 
 Neuro_programm::~Neuro_programm()
 {
+    m_searchMarkerLines.clear();
+    m_selectionMarkerLines.clear();
 
     // =========================================================================
     // ЖЕЛЕЗОБЕТОННЫЙ ЗАЛОН ОТ ПАДЕНИЯ И СБОЯ ОЧИСТКИ ПАМЯТИ ПОТОКОВ (ФИКС СТЕКА)
@@ -6497,6 +6613,7 @@ Neuro_programm::~Neuro_programm()
     }
 
     delete ui;
+    ui = nullptr;
 }
 
 void Neuro_programm::new_progect()
@@ -7323,6 +7440,11 @@ void Neuro_programm::onCloseCurrentFileClicked()
         }
     }
 
+    if (ui->search_panel && ui->search_panel->parentWidget() == filePageWidget) {
+        ui->search_panel->hide();
+        ui->search_panel->setParent(this);
+    }
+
     // 3. Вынимаем страницу из контейнера стэка и полностью зачищаем оперативную память ОЗУ
     ui->centralStackedWidget->removeWidget(filePageWidget);
     if (editor) {
@@ -7430,6 +7552,7 @@ void Neuro_programm::onCloseCurrentFileClicked()
         }
     }
 
+    this->relocateSearchPanelToActiveEditor(false);
     updateSplitButtonActivity();
 }
 
@@ -9225,143 +9348,98 @@ void Neuro_programm::readLspResponse()
 
             qDebug() << ">>> [LSP publishDiagnostics] URI:" << diagUri << "Ошибок:" << diagnostics.size();
 
-            // Ищем активный редактор в текущей вкладке
-            CodeEditor *activeEditor = nullptr;
-            if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
-                activeEditor = ui->centralStackedWidget->currentWidget()->findChild<CodeEditor*>();
-                if (!activeEditor) {
-                    activeEditor = qobject_cast<CodeEditor*>(ui->centralStackedWidget->currentWidget());
-                }
-            }
-
-            if (!activeEditor || !activeEditor->document()) {
+            QString diagFilePath = QUrl(diagUri).toLocalFile();
+            if (diagFilePath.isEmpty()) {
                 continue;
             }
 
-            // Проверяем совпадение открытого файла с файлом в пакете диагностики
-            QString diagFilePath = QUrl(diagUri).toLocalFile();
-            QString editorFilePath = activeEditor->currentFilePath;
-
-            if (!diagFilePath.isEmpty() && !editorFilePath.isEmpty()) {
-                QFileInfo fiDiag(diagFilePath);
-                QFileInfo fiEditor(editorFilePath);
-                if (fiDiag.canonicalFilePath() != fiEditor.canonicalFilePath()) {
-                    continue;
-                }
+            QString canonicalDiagPath = QFileInfo(diagFilePath).canonicalFilePath();
+            if (canonicalDiagPath.isEmpty()) {
+                canonicalDiagPath = diagFilePath;
             }
 
-            // Очищаем глобальные списки перед заполнением
-            Neuro_programm::globalLspErrors.clear();
-            QList<QTextEdit::ExtraSelection> newSelections;
-            std::vector<DiagnosticIssue> overlayIssues;
-            int maxDocLength = activeEditor->document()->characterCount();
-
+            // 1. Собираем данные диагностики в единый кэш для этого файла
+            CachedFileDiagnostics cached;
             for (int i = 0; i < diagnostics.size(); ++i) {
                 QJsonObject diagObj = diagnostics[i].toObject();
                 int severity = diagObj.value("severity").toInt(1);
                 QJsonObject range = diagObj.value("range").toObject();
                 QJsonObject start = range.value("start").toObject();
-                QJsonObject end   = range.value("end").toObject();
+                QJsonObject end = range.value("end").toObject();
 
                 int startLine = start.value("line").toInt();
                 int startChar = start.value("character").toInt();
-                int endChar   = end.value("character").toInt();
+                int endChar = end.value("character").toInt();
                 QString message = diagObj.value("message").toString();
 
-                // 1. Кэш для ToolTip
+                // Кэш для ToolTip и OverviewScrollBar
                 Neuro_programm::LspErrorData errorBlock;
-                errorBlock.severity  = severity;
-                errorBlock.line      = startLine;
+                errorBlock.severity = severity;
+                errorBlock.line = startLine;
                 errorBlock.startChar = startChar;
-                errorBlock.endChar   = endChar;
-                errorBlock.isError   = (severity == 1);
-                errorBlock.message   = message;
+                errorBlock.endChar = endChar;
+                errorBlock.isError = (severity == 1);
+                errorBlock.message = message;
 
                 QJsonValue codeVal = diagObj.value("code");
                 if (codeVal.isString()) errorBlock.code = codeVal.toString();
                 else if (codeVal.isDouble()) errorBlock.code = QString::number(codeVal.toInt());
                 else errorBlock.code = diagObj.value("code").toVariant().toString();
 
-                Neuro_programm::globalLspErrors.append(errorBlock);
+                cached.rawErrors.append(errorBlock);
 
-                // 2. Вектор для ErrorOverlayWidget
+                // Вектор для ErrorOverlayWidget
                 DiagnosticIssue issue;
-                issue.line    = startLine;
-                issue.column  = startChar;
+                issue.line = startLine;
+                issue.column = startChar;
                 issue.message = message;
                 issue.isError = (severity == 1);
-                overlayIssues.push_back(issue);
+                cached.overlayIssues.push_back(issue);
+            }
 
-                // 3. Формирование волнистых подчеркиваний
-                QTextBlock block = activeEditor->document()->findBlockByLineNumber(startLine);
-                if (block.isValid()) {
-                    int blockStart = block.position();
-                    int blockLen   = block.length();
-                    int startPos   = blockStart + startChar;
-                    int endPos     = blockStart + endChar;
+            // Сохраняем в кэш по каноническому пути файла
+            m_diagnosticsCache[canonicalDiagPath] = cached;
+            Neuro_programm::globalLspErrors = cached.rawErrors;
 
-                    if (endPos <= startPos) {
-                        endPos = startPos + 1;
-                    }
-                    if (endPos > blockStart + blockLen && blockLen > 1) {
-                        endPos = blockStart + blockLen - 1;
-                    }
-                    if (startPos >= endPos && blockLen > 1) {
-                        startPos = qMax(blockStart, endPos - 1);
-                    }
+            // 2. Собираем все открытые редакторы через безопасный QPointer
+            QList<QPointer<CodeEditor>> candidateEditors;
+            if (ui->centralStackedWidget) {
+                for (CodeEditor *ed : ui->centralStackedWidget->findChildren<CodeEditor*>()) {
+                    if (ed) candidateEditors.append(ed);
+                }
+            }
+            if (!this->rightEditor.isNull() && ui->widgetRightCharts && ui->widgetRightCharts->isVisible()) {
+                candidateEditors.append(this->rightEditor);
+            }
 
-                    if (startPos >= 0 && startPos < maxDocLength) {
-                        endPos = qBound(startPos + 1, endPos, maxDocLength);
+            // Применяем подсветку, плашку ошибок и маркеры скроллбара
+            for (const QPointer<CodeEditor> &ed : candidateEditors) {
+                if (ed.isNull() || !ed->document()) continue;
 
-                        QTextEdit::ExtraSelection selection;
-                        QColor waveColor;
-                        switch (severity) {
-                            case 1: waveColor = QColor(224, 62, 62); break;   // Ошибка
-                            case 2: waveColor = QColor(235, 145, 15); break;  // Предупреждение
-                            case 3: waveColor = QColor(50, 130, 220); break;  // Инфо
-                            case 4:
-                            default: waveColor = QColor(140, 145, 150); break;
-                        }
+                QString edPath = ed->currentFilePath.isEmpty() ? ed->objectName() : ed->currentFilePath;
+                QString canonicalEdPath = QFileInfo(edPath).canonicalFilePath();
+                if (canonicalEdPath.isEmpty()) canonicalEdPath = edPath;
 
-                        selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-                        selection.format.setUnderlineColor(waveColor);
-                        selection.format.setToolTip(message);
-                        selection.format.setBackground(Qt::transparent);
-
-                        QTextCursor cursor(activeEditor->document());
-                        cursor.setPosition(startPos);
-                        cursor.setPosition(endPos, QTextCursor::KeepAnchor);
-                        selection.cursor = cursor;
-
-                        newSelections.append(selection);
-                    }
+                if (canonicalDiagPath == canonicalEdPath) {
+                    this->applyDiagnosticsToEditor(ed.data(), canonicalDiagPath);
                 }
             }
 
-            // Передаем подсветку в редактор и оверлей
-            activeEditor->setLspDiagnostics(newSelections);
-            activeEditor->setDiagnostics(overlayIssues);
-            this->updateOverviewMarkers(activeEditor);
-            if (activeEditor->viewport()) {
-                activeEditor->viewport()->update();
-            }
-
-            // Подсчет ошибок и предупреждений
+            // 3. Подсчет ошибок и предупреждений для статусбара
             int totalErrors = 0;
             int totalWarnings = 0;
-            for (const auto &issue : overlayIssues) {
+            for (const auto &issue : cached.overlayIssues) {
                 if (issue.isError) totalErrors++;
                 else totalWarnings++;
             }
 
-            // Обновляем кнопку в статусбаре
             this->updateStatusBarErrors(totalErrors, totalWarnings);
 
-            // Обновляем текст в строке состояния
             if (this->statusBar()) {
                 this->statusBar()->clearMessage();
-                if (!newSelections.isEmpty()) {
-                    this->statusBar()->showMessage(QString("Jedi: Обнаружено проблем в коде: %1").arg(newSelections.size()));
+                int totalIssues = cached.rawErrors.size();
+                if (totalIssues > 0) {
+                    this->statusBar()->showMessage(QString("Jedi: Обнаружено проблем в коде: %1").arg(totalIssues));
                     this->statusBar()->setStyleSheet("QStatusBar { color: #ff2a2a; font-weight: bold; }");
                 } else {
                     this->statusBar()->showMessage("Jedi: Ошибок в коде не найдено", 3000);
@@ -9369,7 +9447,7 @@ void Neuro_programm::readLspResponse()
                 }
             }
 
-            // Обновляем таблицу в panelOther
+            // 4. Обновляем таблицу в panelOther
             this->updateProblemsTable(diagFilePath, diagnostics);
 
             continue;
@@ -9402,9 +9480,14 @@ void Neuro_programm::readLspResponse()
 
             docstringText = docstringText.trimmed();
             if (!docstringText.isEmpty()) {
-                CodeEditor* activeEditor = nullptr;
-                if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
-                    activeEditor = ui->centralStackedWidget->currentWidget()->findChild<CodeEditor*>();
+                // Берем последний активный редактор (поддерживает и правый редактор сплита, и левый стек)
+                CodeEditor* activeEditor = !m_activeEditor.isNull() ? m_activeEditor.data() : getCurrentEditor();
+                if (!activeEditor && this->rightEditor && this->rightEditor->underMouse()) {
+                    activeEditor = this->rightEditor.data();
+                }
+
+                if (activeEditor) {
+                    QPoint globalMousePos = activeEditor->property("lastTooltipGlobalPos").toPoint();
                 }
 
                 if (activeEditor) {
@@ -17439,8 +17522,10 @@ void Neuro_programm::runJediAnalysisForWidget(const QString &filePath, QPlainTex
 
 void Neuro_programm::applyHighlighterErrors(const QString &filePath, const QList<int> &errorLines)
 {
-    // Находим правый редактор в оперативной памяти Студии
-    QPlainTextEdit *rightEditor = ui->widgetRightCharts->findChild<QPlainTextEdit*>(QStringLiteral("m_rightCodeEditor"));
+    // Находим правый редактор как CodeEditor* (чтобы был доступен метод setDebuggerSelections)
+    CodeEditor *rightEditor = ui->widgetRightCharts
+        ? ui->widgetRightCharts->findChild<CodeEditor*>(QStringLiteral("m_rightCodeEditor"))
+        : nullptr;
 
     // 1. ОТРИСОВКА НА ЛЕВОЙ ПАНЕЛИ: Вызываем вашу штатную системную подсветку
     // (Она работает по вашему старому проверенному алгоритму)
@@ -17472,8 +17557,8 @@ void Neuro_programm::applyHighlighterErrors(const QString &filePath, const QList
             }
         }
 
-        // Аппаратно накатываем extra-выделения ошибок на правое текстовое поле!
-        rightEditor->setExtraSelections(selections);
+        // Аппаратно накатываем extra-выделения ошибок на правое текстовое поле без затирания волн pylsp!
+        rightEditor->setDebuggerSelections(selections);
         rightEditor->viewport()->update(); // Принудительно заставляем Qt6 перерисовать пиксели
 
         qDebug() << "🎯 [MLOps JEDI ПРАВЫЙ ШЛЮЗ]: Нанесено" << errorLines.size() << "подчеркиваний справа.";
@@ -17629,6 +17714,18 @@ void Neuro_programm::onCloseFileButtonClicked()
     }
 
     if (widgetToRemove) {
+        // ЗАЩИТА: спасаем панель поиска, если она прикреплена к закрываемой вкладке
+        if (ui->search_panel && ui->search_panel->parentWidget() == widgetToRemove) {
+            ui->search_panel->hide();
+            ui->search_panel->setParent(this);
+        }
+
+        // Очищаем маркеры скроллбара для удаляемого редактора
+        if (CodeEditor *ed = widgetToRemove->findChild<CodeEditor*>()) {
+            m_searchMarkerLines.remove(ed);
+            m_selectionMarkerLines.remove(ed);
+        }
+
         if (widgetToRemove == this->m_pipPage) {
             this->m_pipPage = nullptr;
         }
@@ -17648,6 +17745,7 @@ void Neuro_programm::onCloseFileButtonClicked()
 
     // 6. СИНХРОНИЗАЦИЯ: если файлов 0, метод сам погасит кнопку, сбросит комбобокс и включит плейсхолдер
     this->syncDocumentManagerUi();
+    this->relocateSearchPanelToActiveEditor(false);
 }
 
 void Neuro_programm::resetFileControlsToDefault()
@@ -18479,6 +18577,7 @@ void Neuro_programm::updateMinimapsVisibility(bool splitActive)
         if (!ed) continue;
         ed->setVerticalScrollBarPolicy(splitActive ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAsNeeded);
         ed->update();
+        ed->updateOverlayPosition();
     }
 }
 
@@ -18538,6 +18637,7 @@ void Neuro_programm::attachOverviewScrollBar(CodeEditor *editor)
     });
 
     connect(editor, &QObject::destroyed, this, [this, editor]() {
+        if (!this->ui) return;
         m_searchMarkerLines.remove(editor);
         m_selectionMarkerLines.remove(editor);
     });
@@ -18552,8 +18652,19 @@ void Neuro_programm::updateOverviewMarkers(CodeEditor *editor)
 
     QVector<ScrollMarker> markers;
 
-    // 1. Ошибки и предупреждения от pylsp (наивысший приоритет: 3 и 4)
-    for (const auto &err : std::as_const(Neuro_programm::globalLspErrors)) {
+    // Определяем канонический путь файла, открытого именно в ЭТОМ редакторе
+    QString edPath = editor->currentFilePath.isEmpty() ? editor->objectName() : editor->currentFilePath;
+    QString canonicalPath = QFileInfo(edPath).canonicalFilePath();
+    if (canonicalPath.isEmpty()) {
+        canonicalPath = edPath;
+    }
+
+    // 1. Берем ошибки и предупреждения из персонального кэша этого файла
+    const QList<LspErrorData> fileErrors = m_diagnosticsCache.contains(canonicalPath)
+                                               ? m_diagnosticsCache.value(canonicalPath).rawErrors
+                                               : QList<LspErrorData>();
+
+    for (const auto &err : fileErrors) {
         markers.append({
             err.line,
             err.isError ? QColor("#ef4444") : QColor("#f59e0b"),
@@ -18633,62 +18744,225 @@ void Neuro_programm::setupCompactSearchPanel()
 {
     if (!ui->search_panel) return;
 
-    // 1. Разрешаем панели сжиматься под половину экрана в сплит-режиме
     ui->search_panel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    ui->search_panel->setMaximumHeight(78);
+    ui->search_panel->setMinimumHeight(74);
+    ui->search_panel->setMaximumHeight(82);
 
-    // 2. Прячем текстовые подписи слева ("Искать:", "Заменить на:")
-    if (QLabel *lbl1 = ui->search_panel->findChild<QLabel*>("label")) lbl1->hide();
-    if (QLabel *lbl2 = ui->search_panel->findChild<QLabel*>("label_2")) lbl2->hide();
+    // 1. Скрываем все текстовые подписи (QLabel) и все кнопки, кроме кнопки закрытия ("pushButton")
+    for (QLabel *lbl : ui->search_panel->findChildren<QLabel*>()) {
+        lbl->hide();
+    }
+    for (QAbstractButton *btn : ui->search_panel->findChildren<QAbstractButton*>()) {
+        if (btn->objectName() != QLatin1String("pushButton")) {
+            btn->hide();
+        }
+    }
 
-    // 3. Настраиваем поля ввода: подсказки внутри + кнопка очистки + приоритет ширины
+    // 2. Настраиваем два поля ввода на всю ширину
     if (QLineEdit *editSearch = ui->search_panel->findChild<QLineEdit*>("lineEditSearch")) {
         editSearch->setPlaceholderText(QStringLiteral("Искать..."));
         editSearch->setClearButtonEnabled(true);
-        editSearch->setMinimumWidth(110);
+        editSearch->setMinimumWidth(80);
         editSearch->setMaximumWidth(QWIDGETSIZE_MAX);
         QSizePolicy sp(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        sp.setHorizontalStretch(5);
+        sp.setHorizontalStretch(10);
         editSearch->setSizePolicy(sp);
     }
 
     if (QLineEdit *editReplace = ui->search_panel->findChild<QLineEdit*>("lineEditReplace")) {
         editReplace->setPlaceholderText(QStringLiteral("Заменить на..."));
         editReplace->setClearButtonEnabled(true);
-        editReplace->setMinimumWidth(110);
+        editReplace->setMinimumWidth(80);
         editReplace->setMaximumWidth(QWIDGETSIZE_MAX);
         QSizePolicy sp(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        sp.setHorizontalStretch(5);
+        sp.setHorizontalStretch(10);
         editReplace->setSizePolicy(sp);
     }
 
-    // 4. Делаем кнопки действий компактными с полными всплывающими подсказками
-    auto makeCompactBtn = [this](const QString &objName, const QString &shortText, const QString &tip, int maxW) {
-        if (QPushButton *btn = ui->search_panel->findChild<QPushButton*>(objName)) {
-            btn->setText(shortText);
-            btn->setToolTip(tip);
-            btn->setMaximumWidth(maxW);
-            btn->setMinimumWidth(26);
-        }
-    };
-
-    makeCompactBtn("btnFindPrev",         QStringLiteral("↑"),        QStringLiteral("Найти предыдущее (Shift+F3)"), 30);
-    makeCompactBtn("btnFindNext",         QStringLiteral("↓"),        QStringLiteral("Продолжить поиск (F3)"),       30);
-    makeCompactBtn("btnSelectAll",        QStringLiteral("Все"),      QStringLiteral("Выделить все совпадения"),     42);
-    makeCompactBtn("btnReplace",          QStringLiteral("Зам."),     QStringLiteral("Заменить текущее"),            46);
-    makeCompactBtn("btnReplaceNext",      QStringLiteral("Зам. ↓"),   QStringLiteral("Заменить и найти далее"),      54);
-    makeCompactBtn("replaceAllRequested", QStringLiteral("Зам. все"), QStringLiteral("Заменить все в файле"),        66);
-
-    // 5. Перенастраиваем отступы QGridLayout, чтобы не терять драгоценные пиксели
+    // 3. Настраиваем сетку: поля забирают всю ширину, спейсер держит крестик у правого края
     if (QGridLayout *grid = qobject_cast<QGridLayout*>(ui->search_panel->layout())) {
         grid->setContentsMargins(6, 4, 6, 4);
         grid->setHorizontalSpacing(4);
         grid->setVerticalSpacing(4);
-        grid->setColumnStretch(1, 5); // Колонка с полями ввода забирает максимум места
-        grid->setColumnStretch(8, 0); // Спейсер перед крестиком не отнимает место у полей
+        grid->setColumnStretch(1, 10);
+        grid->setColumnStretch(8, 0);
     }
 
-    // 6. Привязываем кнопку закрытия (pushButton)
+    // 4. Привязываем кнопку закрытия ("pushButton")
+    if (QPushButton *btnClose = ui->search_panel->findChild<QPushButton*>("pushButton")) {
+        btnClose->show();
+        btnClose->setToolTip(QStringLiteral("Закрыть панель поиска (Esc)"));
+        disconnect(btnClose, &QPushButton::clicked, nullptr, nullptr);
+        connect(btnClose, &QPushButton::clicked, this, [this]() {
+            if (this->btnSearch) this->btnSearch->setChecked(false);
+            else ui->search_panel->hide();
+        });
+    }
+}
+
+void Neuro_programm::relocateSearchPanelToActiveEditor(bool focusInput)
+{
+    if (!ui->search_panel) return;
+
+    if (!focusInput && !ui->search_panel->isVisible()) {
+        return;
+    }
+
+    const bool isSplitActive = (ui->widgetRightCharts && ui->widgetRightCharts->isVisible());
+    CodeEditor *targetEditor = nullptr;
+    QWidget *targetPane = nullptr;
+
+    if (!isSplitActive) {
+        // Сплит выключен -> панель на всю ширину активной вкладки с полным набором кнопок и подписей
+        if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
+            targetPane = ui->centralStackedWidget->currentWidget();
+            targetEditor = targetPane->findChild<CodeEditor*>();
+        }
+    } else {
+        // Сплит активен -> компактная панель только внутри активной половины
+        if (this->rightEditor && m_activeEditor == this->rightEditor) {
+            targetEditor = this->rightEditor;
+            targetPane = ui->widgetRightCharts;
+        } else if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
+            targetPane = ui->centralStackedWidget->currentWidget();
+            targetEditor = targetPane->findChild<CodeEditor*>();
+        }
+    }
+
+    if (!targetEditor || !targetPane || !targetPane->layout()) {
+        ui->search_panel->hide();
+        ui->search_panel->setParent(this);
+        if (this->btnSearch) {
+            this->btnSearch->blockSignals(true);
+            this->btnSearch->setChecked(false);
+            this->btnSearch->blockSignals(false);
+        }
+        return;
+    }
+
+    // Применяем компактный вид для сплита или полный вид для широкого окна
+    this->updateSearchPanelMode(isSplitActive);
+
+    m_activeEditor = targetEditor;
+    if (ui->search_panel->parentWidget() != targetPane) {
+        ui->search_panel->setParent(targetPane);
+        targetPane->layout()->addWidget(ui->search_panel);
+    }
+
+    if (mainVerticalSplitter) {
+        mainVerticalSplitter->setSizes(QList<int>({this->height(), 0}));
+    }
+
+    ui->search_panel->setVisible(true);
+    ui->search_panel->show();
+
+    this->updateCodeSearch();
+
+    if (focusInput) {
+        if (QLineEdit *searchInput = ui->search_panel->findChild<QLineEdit*>("lineEditSearch")) {
+            const QString sel = targetEditor->textCursor().selectedText();
+            if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator)) {
+                searchInput->setText(sel);
+            }
+            searchInput->setFocus();
+            searchInput->selectAll();
+
+            // Гарантируем появление и отрисовку кнопки очистки после программного setText()
+            QTimer::singleShot(0, searchInput, [this, searchInput]() {
+                if (!searchInput || searchInput->text().isEmpty()) return;
+                searchInput->setClearButtonEnabled(false);
+                searchInput->setClearButtonEnabled(true);
+                if (QToolButton *clearBtn = searchInput->findChild<QToolButton*>()) {
+                    clearBtn->setIcon(QIcon::fromTheme(
+                        QStringLiteral("edit-clear-locationbar-rtl"),
+                        this->style()->standardIcon(QStyle::SP_LineEditClearButton)
+                    ));
+                    clearBtn->setVisible(true);
+                    clearBtn->show();
+                }
+            });
+        }
+    }
+}
+
+void Neuro_programm::updateSearchPanelMode(bool compact)
+{
+    if (!ui->search_panel) return;
+
+    ui->search_panel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    ui->search_panel->setMinimumHeight(74);
+    ui->search_panel->setMaximumHeight(82);
+
+    // 1. В сплит-режиме (compact == true) скрываем подписи и кнопки действий;
+    //    в полноэкранном режиме (compact == false) показываем их обратно
+    for (QLabel *lbl : ui->search_panel->findChildren<QLabel*>()) {
+        lbl->setVisible(!compact);
+    }
+    for (QAbstractButton *btn : ui->search_panel->findChildren<QAbstractButton*>()) {
+        if (btn->objectName() == QLatin1String("pushButton")) {
+            btn->setVisible(true); // Кнопка закрытия видна всегда
+        } else {
+            btn->setVisible(!compact);
+        }
+    }
+
+    // Вспомогательная лямбда для настройки стиля и контрастной иконки очистки внутри QLineEdit
+    auto setupClearIcon = [this](QLineEdit *edit) {
+        if (!edit) return;
+        edit->setClearButtonEnabled(true);
+        edit->setStyleSheet(QStringLiteral(
+            "QLineEdit {"
+            "  padding: 2px 22px 2px 6px !important;"
+            "  border: 1px solid #bcbebf !important;"
+            "  border-radius: 3px !important;"
+            "  background-color: #ffffff !important;"
+            "  color: #232629 !important;"
+            "}"
+            "QLineEdit:focus {"
+            "  border: 1px solid #3daee9 !important;"
+            "}"
+        ));
+
+        if (QToolButton *clearBtn = edit->findChild<QToolButton*>()) {
+            clearBtn->setIcon(QIcon::fromTheme(
+                QStringLiteral("edit-clear-locationbar-rtl"),
+                this->style()->standardIcon(QStyle::SP_LineEditClearButton)
+            ));
+            clearBtn->setCursor(Qt::PointingHandCursor);
+        }
+    };
+
+    // 2. Настраиваем два поля ввода
+    if (QLineEdit *editSearch = ui->search_panel->findChild<QLineEdit*>("lineEditSearch")) {
+        editSearch->setPlaceholderText(compact ? QStringLiteral("Искать...") : QString());
+        editSearch->setMinimumWidth(compact ? 80 : 180);
+        editSearch->setMaximumWidth(QWIDGETSIZE_MAX);
+        QSizePolicy sp(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        sp.setHorizontalStretch(compact ? 10 : 5);
+        editSearch->setSizePolicy(sp);
+        setupClearIcon(editSearch);
+    }
+
+    if (QLineEdit *editReplace = ui->search_panel->findChild<QLineEdit*>("lineEditReplace")) {
+        editReplace->setPlaceholderText(compact ? QStringLiteral("Заменить на...") : QString());
+        editReplace->setMinimumWidth(compact ? 80 : 180);
+        editReplace->setMaximumWidth(QWIDGETSIZE_MAX);
+        QSizePolicy sp(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        sp.setHorizontalStretch(compact ? 10 : 5);
+        editReplace->setSizePolicy(sp);
+        setupClearIcon(editReplace);
+    }
+
+    // 3. Корректируем пропорции сетки QGridLayout
+    if (QGridLayout *grid = qobject_cast<QGridLayout*>(ui->search_panel->layout())) {
+        grid->setContentsMargins(6, 4, 6, 4);
+        grid->setHorizontalSpacing(compact ? 4 : 6);
+        grid->setVerticalSpacing(4);
+        grid->setColumnStretch(1, compact ? 10 : 5);
+        grid->setColumnStretch(8, 0);
+    }
+
+    // 4. Кнопка закрытия
     if (QPushButton *btnClose = ui->search_panel->findChild<QPushButton*>("pushButton")) {
         btnClose->setToolTip(QStringLiteral("Закрыть панель поиска (Esc)"));
         disconnect(btnClose, &QPushButton::clicked, nullptr, nullptr);
@@ -18699,36 +18973,70 @@ void Neuro_programm::setupCompactSearchPanel()
     }
 }
 
-void Neuro_programm::openSearchInActivePane()
+void Neuro_programm::applyDiagnosticsToEditor(CodeEditor *editor, const QString &filePath)
 {
-    if (!ui->search_panel) return;
+    if (!editor || !editor->document()) return;
 
-    CodeEditor *targetEditor = m_activeEditor ? m_activeEditor.data() : getCurrentEditor();
-    QWidget *targetPane = nullptr;
+    QString canonicalPath = QFileInfo(filePath).canonicalFilePath();
+    if (canonicalPath.isEmpty()) canonicalPath = filePath;
 
-    if (this->rightEditor && targetEditor == this->rightEditor && ui->widgetRightCharts->isVisible()) {
-        targetPane = ui->widgetRightCharts;
-    } else if (ui->centralStackedWidget) {
-        targetPane = ui->centralStackedWidget->currentWidget();
+    if (!m_diagnosticsCache.contains(canonicalPath)) {
+        editor->setLspDiagnostics({});
+        editor->setDiagnostics({});
+        this->updateOverviewMarkers(editor);
+        return;
     }
 
-    // Переносим панель поиска строго в активную половину экрана
-    if (targetPane && targetPane->layout() && ui->search_panel->parentWidget() != targetPane) {
-        ui->search_panel->setParent(targetPane);
-        targetPane->layout()->addWidget(ui->search_panel);
-    }
+    const CachedFileDiagnostics &cached = m_diagnosticsCache[canonicalPath];
+    QList<QTextEdit::ExtraSelection> docSelections;
+    int maxDocLength = editor->document()->characterCount();
 
-    ui->search_panel->setVisible(true);
-    ui->search_panel->show();
+    for (const auto &err : cached.rawErrors) {
+        QTextBlock block = editor->document()->findBlockByLineNumber(err.line);
+        if (!block.isValid()) continue;
 
-    if (QLineEdit *searchInput = ui->search_panel->findChild<QLineEdit*>("lineEditSearch")) {
-        if (targetEditor) {
-            const QString sel = targetEditor->textCursor().selectedText();
-            if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator)) {
-                searchInput->setText(sel);
-            }
+        int blockStart = block.position();
+        int blockLen = block.length();
+        int startPos = blockStart + err.startChar;
+        int endPos = qMax(startPos + 1, blockStart + err.endChar);
+
+        if (endPos > blockStart + blockLen && blockLen > 1) endPos = blockStart + blockLen - 1;
+        if (startPos >= endPos && blockLen > 1) startPos = qMax(blockStart, endPos - 1);
+
+        if (startPos >= 0 && startPos < maxDocLength) {
+            endPos = qBound(startPos + 1, endPos, maxDocLength);
+            QTextEdit::ExtraSelection selection;
+            QColor waveColor = (err.severity == 1) ? QColor(224, 62, 62)
+                             : (err.severity == 2) ? QColor(235, 145, 15)
+                                                   : QColor(50, 130, 220);
+            selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+            selection.format.setUnderlineColor(waveColor);
+            selection.format.setToolTip(err.message);
+            selection.format.setBackground(Qt::transparent);
+
+            QTextCursor cursor(editor->document());
+            cursor.setPosition(startPos);
+            cursor.setPosition(endPos, QTextCursor::KeepAnchor);
+            selection.cursor = cursor;
+            docSelections.append(selection);
         }
-        searchInput->setFocus();
-        searchInput->selectAll();
     }
+
+    editor->setLspDiagnostics(docSelections);
+    editor->setDiagnostics(cached.overlayIssues);
+    this->updateOverviewMarkers(editor);
+    if (editor->viewport()) {
+        editor->viewport()->update();
+    }
+}
+
+QList<Neuro_programm::LspErrorData> Neuro_programm::getCachedErrorsForFile(const QString &filePath)
+{
+    if (!self || filePath.isEmpty()) return globalLspErrors;
+    QString canonical = QFileInfo(filePath).canonicalFilePath();
+    if (canonical.isEmpty()) canonical = filePath;
+    if (self->m_diagnosticsCache.contains(canonical)) {
+        return self->m_diagnosticsCache.value(canonical).rawErrors;
+    }
+    return {};
 }
