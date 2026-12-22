@@ -1526,6 +1526,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     this->rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor"));
                     this->rightEditor->setReadOnly(false);
                     this->rightEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                    this->rightEditor->setLineWrapMode(QPlainTextEdit::NoWrap);
+                    this->rightEditor->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
                     this->rightEditor->setContextMenuPolicy(Qt::CustomContextMenu);
                     connect(this->rightEditor, &CodeEditor::customContextMenuRequested,
                             this->rightEditor, &CodeEditor::showEditorContextMenu);
@@ -7226,6 +7228,8 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         codeFont.setStyleHint(QFont::Monospace);
         codeFont.setFixedPitch(true);
         editor->setFont(codeFont);
+        editor->setLineWrapMode(QPlainTextEdit::NoWrap);
+        editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
         PythonHighlighter *highlighter = new PythonHighlighter(editor->document());
         editor->setProperty("jedi_highlighter", QVariant::fromValue(highlighter));
@@ -18578,6 +18582,12 @@ void Neuro_programm::updateMinimapsVisibility(bool splitActive)
         ed->setVerticalScrollBarPolicy(splitActive ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAsNeeded);
         ed->update();
         ed->updateOverlayPosition();
+
+        if (splitActive) {
+            ed->setLineWrapMode(QPlainTextEdit::NoWrap);
+            ed->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        }
+
     }
 }
 
