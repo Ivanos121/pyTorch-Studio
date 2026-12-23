@@ -2,6 +2,113 @@
 
 using namespace Qt::Literals;
 
+// =============================================================================
+// ЕДИНАЯ ТЕМА СКРОЛЛБАРОВ
+// =============================================================================
+ScrollBarTheme ScrollBarTheme::light()
+{
+    ScrollBarTheme t;
+    t.track         = QColor(0xef, 0xf0, 0xf1); // Breeze Light: фон окна
+    t.trackBorder   = QColor(0xcb, 0xcf, 0xd2);
+    t.handle        = QColor(0xb9, 0xbd, 0xc1);
+    t.handleHover   = QColor(0x9a, 0x9f, 0xa4);
+    t.handlePressed = QColor(0x3d, 0xae, 0xe9); // синий акцент Breeze
+    return t;
+}
+
+ScrollBarTheme ScrollBarTheme::dark()
+{
+    ScrollBarTheme t;
+    t.track         = QColor(0x23, 0x26, 0x29); // Breeze Dark: фон окна
+    t.trackBorder   = QColor(0x31, 0x36, 0x3b);
+    t.handle        = QColor(0x4d, 0x50, 0x53);
+    t.handleHover   = QColor(0x6b, 0x70, 0x76);
+    t.handlePressed = QColor(0x3d, 0xae, 0xe9);
+    return t;
+}
+
+QString editorScrollBarStyleSheet(const ScrollBarTheme &theme)
+{
+    const QString thickness = QString::number(theme.thickness);
+    const QString minLen    = QString::number(theme.minLength);
+
+    const QString track         = theme.track.name(QColor::HexRgb);
+    const QString trackBorder   = theme.trackBorder.name(QColor::HexRgb);
+    const QString handle        = theme.handle.name(QColor::HexRgb);
+    const QString handleHover   = theme.handleHover.name(QColor::HexRgb);
+    const QString handlePressed = theme.handlePressed.name(QColor::HexRgb);
+
+    QString qss;
+
+    // --- ВЕРТИКАЛЬНЫЙ ---
+    qss += QStringLiteral(
+               "QScrollBar:vertical {"
+               "  background: %1;"
+               "  width: %2px;"
+               "  margin: 0px;"
+               "  padding: 0px;"
+               "  border: none;"
+               "  border-left: 1px solid %3;"
+               "}"
+               "QScrollBar::handle:vertical {"
+               "  background: %4;"
+               "  min-height: %5px;"
+               "  border-radius: 4px;"
+               "  margin: 0px 1px 0px 1px;"
+               "}"
+               "QScrollBar::handle:vertical:hover {"
+               "  background: %6;"
+               "}"
+               "QScrollBar::handle:vertical:pressed {"
+               "  background: %7;"
+               "}"
+               "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {"
+               "  height: 0px;"
+               "  width: 0px;"
+               "  background: none;"
+               "  border: none;"
+               "}"
+               "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {"
+               "  background: none;"
+               "}")
+        .arg(track, thickness, trackBorder, handle, minLen, handleHover, handlePressed);
+
+    // --- ГОРИЗОНТАЛЬНЫЙ (строго те же параметры, что и у вертикального) ---
+    qss += QStringLiteral(
+               "QScrollBar:horizontal {"
+               "  background: %1;"
+               "  height: %2px;"
+               "  margin: 0px;"
+               "  padding: 0px;"
+               "  border: none;"
+               "  border-top: 1px solid %3;"
+               "}"
+               "QScrollBar::handle:horizontal {"
+               "  background: %4;"
+               "  min-width: %5px;"
+               "  border-radius: 4px;"
+               "  margin: 1px 0px 1px 0px;"
+               "}"
+               "QScrollBar::handle:horizontal:hover {"
+               "  background: %6;"
+               "}"
+               "QScrollBar::handle:horizontal:pressed {"
+               "  background: %7;"
+               "}"
+               "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {"
+               "  height: 0px;"
+               "  width: 0px;"
+               "  background: none;"
+               "  border: none;"
+               "}"
+               "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {"
+               "  background: none;"
+               "}")
+        .arg(track, thickness, trackBorder, handle, minLen, handleHover, handlePressed);
+
+    return qss;
+}
+
 void BreezeFlatStyle::drawComplexControl(ComplexControl control,
                                          const QStyleOptionComplex *option,
                                          QPainter *painter,

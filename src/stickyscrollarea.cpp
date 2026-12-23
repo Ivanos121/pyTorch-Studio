@@ -23,11 +23,22 @@ StickyScrollArea::StickyScrollArea(CodeEditor *editor)
 
 bool StickyScrollArea::eventFilter(QObject *obj, QEvent *event)
 {
-    // Перехватываем сигналы отрисовки/скролла редактора для NOAA обновления липких строк
+    // Перехватываем сигналы отрисовки/скролла редактора для обновления липких строк
+    if (obj == m_editor) {
+        // Ресайз/смена шрифта (зум) должны пересчитать и геометрию, и высоту строки
+        if (event->type() == QEvent::Resize) {
+            updateGeometrySize();
+            metaObject()->invokeMethod(this, &StickyScrollArea::calculateStickyBlocks, Qt::QueuedConnection);
+        } else if (event->type() == QEvent::FontChange) {
+            m_lineHeight = m_editor->fontMetrics().height();
+            metaObject()->invokeMethod(this, &StickyScrollArea::calculateStickyBlocks, Qt::QueuedConnection);
+        }
+    }
+
     if (obj == m_editor || obj == m_editor->viewport()) {
         if (event->type() == QEvent::Wheel ||
             event->type() == QEvent::KeyPress ||
-            event->type() == QEvent::ContextMenu) // <-- Исправлено здесь
+            event->type() == QEvent::ContextMenu)
         {
             // Небольшая задержка, чтобы QPlainTextEdit успел обновить свой firstVisibleBlock
             metaObject()->invokeMethod(this, &StickyScrollArea::calculateStickyBlocks, Qt::QueuedConnection);
@@ -39,16 +50,21 @@ bool StickyScrollArea::eventFilter(QObject *obj, QEvent *event)
 
 void StickyScrollArea::updateGeometrySize()
 {
-    QRect cr = m_editor->contentsRect();
+    // Панель живёт ровно над viewport: это единственная корректная система координат,
+    // потому что QPlainTextEdit сдвигает текст внутри viewport на viewportMargins.
+    const QRect vp = m_editor->viewport()->geometry();
 
-    // Используем методы ширины панелей из вашего codeeditor.h
-    int lineNumWidth = m_editor->lineNumberAreaWidth();
-    int foldWidth = m_editor->foldingAreaWidth();
+    // Справа отступаем ширину миникарты и вертикального скроллбара,
+    // чтобы не перекрывать их.
+    int rightMargin = m_editor->minimapVisibleWidth();
+    if (QScrollBar *vbar = m_editor->verticalScrollBar()) {
+        if (vbar->isVisibleTo(m_editor)) {
+            rightMargin += vbar->width();
+        }
+    }
 
-    int leftOffset = cr.left() + lineNumWidth + foldWidth;
-    int rightMargin = 70; // Ваша фиксированная ширина миникарты из resizeEvent
-
-    setGeometry(QRect(leftOffset, cr.top(), cr.width() - leftOffset - rightMargin, height()));
+    setGeometry(QRect(vp.left(), vp.top(),
+                      qMax(0, vp.width() - rightMargin), height()));
 }
 
 void StickyScrollArea::calculateStickyBlocks()
@@ -92,8 +108,12 @@ void StickyScrollArea::calculateStickyBlocks()
         block = block.previous();
     }
 
-    // Корректируем высоту панели
-    int targetHeight = m_stickyBlocks.size() * m_lineHeight;
+    // Корректируем высоту панели по РЕАЛЬНОЙ высоте блоков (а не по метрике шрифта),
+    // иначе при переносах/разных шрифтах липкие строки наезжают друг на друга.
+    int targetHeight = 0;
+    for (const QTextBlock &block : std::as_const(m_stickyBlocks)) {
+        targetHeight += static_cast<int>(m_editor->getBlockHeight(block));
+    }
     if (height() != targetHeight) {
         setFixedHeight(targetHeight);
         updateGeometrySize();
@@ -112,17 +132,23 @@ void StickyScrollArea::paintEvent(QPaintEvent *event)
     // --- 1. ВЫЧИСЛЕНИЕ ЭФФЕКТА ВЫТАЛКИВАНИЯ (PUSH EFFECT) ---
     int pushYOffset = 0; // Смещение вверх всей панели в пикселях
 
+    // Полная высота панели = сумма реальных высот прилипших блоков
+    int panelHeight = 0;
+    for (const QTextBlock &block : std::as_const(m_stickyBlocks)) {
+        panelHeight += static_cast<int>(m_editor->getBlockHeight(block));
+    }
+
     // Нам интересен блок, который идет сразу за последним прилипшим
     QTextBlock lastStickyBlock = m_stickyBlocks.last();
     QTextBlock nextBlock = lastStickyBlock.next();
 
     if (nextBlock.isValid()) {
-        // Используем новые безопасные геттеры вашего CodeEditor
+        // Координаты следующего блока относительно viewport (с учётом вертикального скролла)
         int nextBlockTop = m_editor->getBlockTop(nextBlock) + m_editor->getVerticalOffset();
+        int lastStickyHeight = static_cast<int>(m_editor->getBlockHeight(lastStickyBlock));
 
         // Если следующий блок уже поджимает нашу Sticky-панель снизу
-        int panelHeight = m_stickyBlocks.size() * m_lineHeight;
-        if (nextBlockTop < panelHeight && nextBlockTop > panelHeight - m_lineHeight) {
+        if (nextBlockTop < panelHeight && nextBlockTop > panelHeight - lastStickyHeight) {
             // Рассчитываем плавный сдвиг вверх
             pushYOffset = nextBlockTop - panelHeight;
         }
@@ -139,8 +165,15 @@ void StickyScrollArea::paintEvent(QPaintEvent *event)
     indentPen.setStyle(Qt::SolidLine);
 
     int y = pushYOffset; // Начальная координата отрисовки с учетом выталкивания
-    int xOffset = m_editor->getHorizontalOffset(); // Наш геттер смещения
-    int lineNumberAreaWidth = m_editor->lineNumberAreaWidth();
+
+    // PyCharm-поведение: липкая строка статична по горизонтали и всегда показывает
+    // начало строки, независимо от горизонтальной прокрутки текста снизу.
+    const int textOffsetX = 2; // небольшой отступ от левого края панели
+
+    // Ограничиваем отрисовку правым краем панели, чтобы длинные объявления
+    // не вылезали за её границы.
+    painter.save();
+    painter.setClipRect(QRect(0, pushYOffset, width(), height() - pushYOffset));
 
     // --- 4. ОСНОВНОЙ ЦИКЛ ОТРИСОВКИ СТРОК И ЛИНИЙ ---
     for (const QTextBlock &block : m_stickyBlocks) {
@@ -148,6 +181,9 @@ void StickyScrollArea::paintEvent(QPaintEvent *event)
         if (layoutObj && layoutObj->lineCount() > 0) {
             QTextLine textLine = layoutObj->lineAt(0);
             QString text = block.text();
+
+            // Реальная высота строки блока (совпадает с отрисовкой основного текста)
+            const int blockHeight = static_cast<int>(m_editor->getBlockHeight(block));
 
             // А. Отрисовка вертикальных линий отступов (Indent Guides)
             int leadingSpaces = 0;
@@ -167,25 +203,27 @@ void StickyScrollArea::paintEvent(QPaintEvent *event)
                 int targetCharIndex = (i - 1) * 4;
                 qreal startTextX = textLine.cursorToX(targetCharIndex);
 
-                // Вычисляем физический X. Так как координаты m_stickyScrollWidget уже
-                // смещены относительно номеров строк, вычитаем их ширину для выравнивания текста
-                int lineX = xOffset + static_cast<int>(startTextX) - lineNumberAreaWidth;
-                lineX += 1; // Оптический микро-сдвиг
+                const int lineX = textOffsetX + static_cast<int>(startTextX) + 1;
 
                 // Рисуем отрезок строго в границах текущей прилипшей строки
-                painter.drawLine(lineX, y, lineX, y + m_lineHeight);
+                painter.drawLine(lineX, y, lineX, y + blockHeight);
             }
             painter.restore();
 
             // Б. Отрисовка подсвеченного текста блока (Breeze форматы синтаксиса)
             painter.save();
-            painter.translate(xOffset - lineNumberAreaWidth, y);
+            painter.translate(textOffsetX, y);
             QList<QTextLayout::FormatRange> blockFormats = layoutObj->formats();
             layoutObj->draw(&painter, QPointF(0, 0), blockFormats);
             painter.restore();
+
+            y += blockHeight;
+            continue;
         }
         y += m_lineHeight;
     }
+
+    painter.restore();
 
     // --- 5. ФИНАЛЬНАЯ НИЖНЯЯ ГРАНИЦА ПАНЕЛИ ---
     painter.setPen(QColor("#b0b4bc"));
@@ -197,7 +235,19 @@ void StickyScrollArea::paintEvent(QPaintEvent *event)
 void StickyScrollArea::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton && !m_stickyBlocks.isEmpty()) {
-        int clickedIndex = event->position().y() / m_lineHeight;
+        // Определяем, по какой прилипшей строке кликнули, с учётом реальных высот блоков
+        int clickedY = static_cast<int>(event->position().y());
+        int accTop = 0;
+        int clickedIndex = -1;
+        for (int i = 0; i < m_stickyBlocks.size(); ++i) {
+            int h = static_cast<int>(m_editor->getBlockHeight(m_stickyBlocks[i]));
+            if (clickedY >= accTop && clickedY < accTop + h) {
+                clickedIndex = i;
+                break;
+            }
+            accTop += h;
+        }
+
         if (clickedIndex >= 0 && clickedIndex < m_stickyBlocks.size()) {
             QTextBlock targetBlock = m_stickyBlocks[clickedIndex];
 

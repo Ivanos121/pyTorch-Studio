@@ -328,6 +328,31 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // 3. Соединяем вставку сгенерированного кода
     connect(m_aiManager, &LocalAiManager::codeGenerated, this, &Neuro_programm::insertGeneratedCodeIntoEditor);
 
+    // 3.1. Итог операций загрузки/выгрузки моделей: обновляем меню и шлём D-Bus-уведомление
+    connect(m_aiManager, &LocalAiManager::modelOperationFinished, this,
+            [this](const QString &model, bool loaded, bool ok, const QString &err) {
+        if (ok) {
+            m_activeAiModel = loaded ? model : QString();
+        }
+        this->refreshAiModelMenu();
+
+        if (ok) {
+            if (loaded) {
+                qInfo().noquote() << QStringLiteral("[AI] Итог операции: модель %1 загружена в память").arg(model);
+                this->sendSystemNotification(QStringLiteral("PyTorch Studio: ИИ"),
+                    QStringLiteral("Модель %1 загружена в память.").arg(model));
+            } else {
+                qInfo().noquote() << QStringLiteral("[AI] Итог операции: модель %1 выгружена из памяти").arg(model);
+                this->sendSystemNotification(QStringLiteral("PyTorch Studio: ИИ"),
+                    QStringLiteral("Модель %1 выгружена из памяти.").arg(model));
+            }
+        } else {
+            qWarning().noquote() << QStringLiteral("[AI] Итог операции: ошибка для модели %1: %2").arg(model, err);
+            this->sendSystemNotification(QStringLiteral("PyTorch Studio: Ошибка ИИ"),
+                QStringLiteral("Не удалось изменить модель %1:\n%2").arg(model, err));
+        }
+    });
+
     // 4. Запускаем сервер
     m_aiManager->startServer();
 
@@ -1090,9 +1115,15 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             {
                 // СОСТОЯНИЕ А: ВХОД В ЖУРНАЛ СЕССИЙ
                 if (ui->widgetRightCharts && ui->widgetRightCharts->isVisible()) {
-                    ui->mainHorizontalSplitter->setSizes(QList<int>({1000, 0}));
+                    // Ширину берём у самого сплиттера, а не константу 1000:
+                    // иначе сумма размеров превышает доступную область и правый край уезжает.
+                    const int splitW = ui->mainHorizontalSplitter && ui->mainHorizontalSplitter->width() > 0
+                                           ? ui->mainHorizontalSplitter->width()
+                                           : qMax(0, this->width() - 68);
+                    ui->mainHorizontalSplitter->setSizes(QList<int>({splitW, 0}));
                     ui->widgetRightCharts->setVisible(false);
                     ui->mainHorizontalSplitter->setCollapsible(0, false);
+                    ui->mainHorizontalSplitter->setCollapsible(1, true);
                 }
 
                 // Гасим соседние инженерные экшены прошивки, чтобы освободить сайдбар
@@ -1236,6 +1267,13 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     // 5. Жестко фиксируем итоговую высоту (35 шапка + 35 меню + 30 чипы = 100px)
     topContainerBar->setFixedHeight(85);
+
+    // Горизонтально тулбар НЕ должен раздувать окно: QToolBar по умолчанию заявляет
+    // минимальную ширину по содержимому, и вместе с широкой строкой (fileComboBox +
+    // comboDevice + кнопки сплита) окно становилось шире экрана — правый край
+    // уходил за монитор при выходе из сплит-режима. Позволяем сжиматься.
+    topContainerBar->setMinimumWidth(0);
+    topContainerBar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 
     // 6. НАДЁЖНЫЙ МОНТАЖ В ОКНО: Тулбар встает на самый верхний слой приложения, прижимая доки вниз!
     this->addToolBar(Qt::TopToolBarArea, topContainerBar);
@@ -1399,6 +1437,87 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                                               ));
             infoBarLayout->insertWidget(insertIndex++, btnSplitScreen);
 
+            // 4.1. КНОПКА ФИКСАЦИИ МИНИКАРТЫ (справа от кнопки сплита)
+            // В сплит-режиме неактивна: миникарт нет, зато видны оба скроллбара.
+            btnMinimapToggle = new QToolButton(ui->widget_3);
+            btnMinimapToggle->setObjectName(QStringLiteral("btnMinimapToggle"));
+            btnMinimapToggle->setCheckable(true);
+            btnMinimapToggle->setChecked(true); // по умолчанию миникарта видна
+            btnMinimapToggle->setCursor(Qt::PointingHandCursor);
+            btnMinimapToggle->setToolTip(QStringLiteral("Показать/скрыть миникарту"));
+            {
+                QIcon minimapIcon = QIcon(QStringLiteral(":/Data/system_icons/labplot-xy-interpolation-curve.svg"));
+                btnMinimapToggle->setIcon(QIcon::fromTheme(QStringLiteral("view-fit-width"), minimapIcon));
+            }
+            btnMinimapToggle->setIconSize(QSize(15, 15));
+            btnMinimapToggle->setFixedSize(29, 29);
+            btnMinimapToggle->setStyleSheet(btnSplitScreen->styleSheet());
+            infoBarLayout->insertWidget(insertIndex++, btnMinimapToggle);
+
+            connect(btnMinimapToggle, &QToolButton::clicked, this, [this](bool checked) {
+                // В сплит-режиме миникарта всегда скрыта — кнопка неактивна.
+                if (this->btnSplitScreen && this->btnSplitScreen->isChecked()) {
+                    return;
+                }
+                // Тумблер: состояние берём из самой кнопки (нажала — скрыть, ещё раз — показать).
+                const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+                for (CodeEditor *ed : std::as_const(editors)) {
+                    if (ed) ed->setMinimapEnabled(checked);
+                }
+                if (!this->rightEditor.isNull()) {
+                    this->rightEditor->setMinimapEnabled(checked);
+                }
+            });
+
+            // 4.2. КНОПКА ВЫПАДАЮЩЕГО МЕНЮ МОДЕЛЕЙ OLLAMA В ПАМЯТИ (справа от миникарты)
+            btnAiMemoryToggle = new QToolButton(ui->widget_3);
+            btnAiMemoryToggle->setObjectName(QStringLiteral("btnAiMemoryToggle"));
+            btnAiMemoryToggle->setCursor(Qt::PointingHandCursor);
+            btnAiMemoryToggle->setToolTip(QStringLiteral(
+                "Локальные ИИ-модели Ollama.\n"
+                "Клик по названию модели загружает её в память (одновременно одна модель).\n"
+                "«Выгрузить из памяти» освобождает ОЗУ/VRAM.\n"
+                "По умолчанию модели не загружены."));
+            btnAiMemoryToggle->setIcon(QIcon::fromTheme(
+                QStringLiteral("media-playlist-play"),
+                QIcon(QStringLiteral(":/Data/system_icons/media-playlist-play.svg"))));
+            btnAiMemoryToggle->setIconSize(QSize(15, 15));
+            btnAiMemoryToggle->setFixedSize(29, 29);
+            btnAiMemoryToggle->setStyleSheet(btnSplitScreen->styleSheet());
+
+            {
+                QMenu *aiModelMenu = new QMenu(btnAiMemoryToggle);
+                aiModelMenu->setStyleSheet(
+                    "QMenu { background-color: #ffffff; color: #1e1e1e; border: 1px solid #cbd5e1; font-family: monospace; }"
+                    "QMenu::item { padding: 6px 24px 6px 16px; background: transparent; }"
+                    "QMenu::item:selected { background-color: #e2e8f0; color: #000000; font-weight: bold; }"
+                );
+
+                actAiChat = aiModelMenu->addAction(QStringLiteral("○ qwen-chat-7b"));
+                actAiCode = aiModelMenu->addAction(QStringLiteral("○ qwen-code-3b"));
+                aiModelMenu->addSeparator();
+                actAiUnload = aiModelMenu->addAction(QStringLiteral("Выгрузить из памяти"));
+                actAiUnload->setEnabled(false);
+
+                btnAiMemoryToggle->setMenu(aiModelMenu);
+                btnAiMemoryToggle->setPopupMode(QToolButton::InstantPopup);
+            }
+            infoBarLayout->insertWidget(insertIndex++, btnAiMemoryToggle);
+
+            connect(actAiChat, &QAction::triggered, this, [this]() {
+                this->requestAiModelOperation(QStringLiteral("qwen-chat-7b"));
+            });
+            connect(actAiCode, &QAction::triggered, this, [this]() {
+                this->requestAiModelOperation(QStringLiteral("qwen-code-3b"));
+            });
+            connect(actAiUnload, &QAction::triggered, this, [this]() {
+                if (!this->m_aiManager || this->m_activeAiModel.isEmpty()) return;
+                qInfo().noquote() << QStringLiteral("[AI] Пользователь запросил выгрузку модели %1")
+                                         .arg(this->m_activeAiModel);
+                this->m_aiManager->unloadModel(this->m_activeAiModel);
+            });
+            this->refreshAiModelMenu();
+
             // ---------------------------------------------------------------------
             // ТРЕБОВАНИЕ 1: ЛОГИКА АВТОБЛОКИРОВКИ (Активна строго для текстовых скриптов)
             // ---------------------------------------------------------------------
@@ -1489,10 +1608,15 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     if (this->lblDataCounter)      this->lblDataCounter->setVisible(false);
                     if (this->lblSessionIndicator) this->lblSessionIndicator->setVisible(false);
 
-                    // 2. Скрываем миникарты в обоих редакторах[cite: 133]
+                    // 2. В сплит-режиме миникарты нет. Состояние кнопки НЕ трогаем:
+                    //    пользовательский выбор должен сохраниться для возврата в однопанельный режим.
                     this->updateMinimapsVisibility(true);
 
                     // 3. Подготовка контейнера правой панели
+                    // Снимаем "схлопывающий" лимит, выставленный при выключении сплита,
+                    // иначе правая панель останется шириной 0 и сплит «не раскроется».
+                    ui->widgetRightCharts->setMinimumWidth(0);
+                    ui->widgetRightCharts->setMaximumWidth(QWIDGETSIZE_MAX);
                     ui->widgetRightCharts->setVisible(true);
                     if (ui->search_panel && ui->search_panel->parentWidget() == ui->widgetRightCharts) {
                         ui->search_panel->hide();
@@ -1525,9 +1649,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     this->attachOverviewScrollBar(this->rightEditor);
                     this->rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor"));
                     this->rightEditor->setReadOnly(false);
-                    this->rightEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                    // В сплит-режиме миникарты нет: редактор занимает всю ширину,
+                    // а оба скроллбара всегда видимы и стилизованы единой темой.
+                    this->rightEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
                     this->rightEditor->setLineWrapMode(QPlainTextEdit::NoWrap);
-                    this->rightEditor->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                    this->rightEditor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+                    this->rightEditor->setMinimapEnabled(false);
                     this->rightEditor->setContextMenuPolicy(Qt::CustomContextMenu);
                     connect(this->rightEditor, &CodeEditor::customContextMenuRequested,
                             this->rightEditor, &CodeEditor::showEditorContextMenu);
@@ -1543,9 +1670,26 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     QFontMetrics fm(codeFont);
                     this->rightEditor->setTabStopDistance(fm.horizontalAdvance(QLatin1Char(' ')) * 4);
 
-                    // Подсветка синтаксиса Python[cite: 84]
-                    PythonHighlighter *highlighter = new PythonHighlighter(this->rightEditor->document());
-                    this->rightEditor->setProperty("jedi_highlighter", QVariant::fromValue(highlighter));
+                    // Подсветка синтаксиса Python.
+                    // ВАЖНО: CodeEditor уже создаёт PythonHighlighter в своём конструкторе
+                    // и хранит его в m_highlighter. Повторное создание второго QSyntaxHighlighter
+                    // на тот же QTextDocument затирало форматы первого — пропадала подсветка def/class.
+                    // Хайлайтер является дочерним объектом QTextDocument, поэтому ищем его там.
+                    if (QTextDocument *rightDoc = this->rightEditor->document()) {
+                        if (PythonHighlighter *existingHighlighter = rightDoc->findChild<PythonHighlighter*>()) {
+                            this->rightEditor->setProperty("jedi_highlighter", QVariant::fromValue(existingHighlighter));
+                            existingHighlighter->rehighlight();
+                        } else {
+                            PythonHighlighter *highlighter = new PythonHighlighter(rightDoc);
+                            this->rightEditor->setProperty("jedi_highlighter", QVariant::fromValue(highlighter));
+                            highlighter->rehighlight();
+                        }
+                    }
+
+                    // Миникарты в сплит-режиме нет — прячем её окончательно.
+                    this->rightEditor->setMinimapEnabled(false);
+                    // Маркеры на вертикальном скроллбаре правой панели.
+                    this->updateOverviewMarkers(this->rightEditor);
 
                     rightLayout->addWidget(this->rightEditor);
 
@@ -1568,14 +1712,11 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         }
 
                         connect(this->m_btnCloseLeftPane, &QToolButton::clicked, this, [this]() {
-                            if (this->rightEditor && !this->rightEditor->toPlainText().isEmpty()) {
-                                QWidget *curPage = ui->centralStackedWidget->currentWidget();
-                                CodeEditor *leftEd = curPage ? curPage->findChild<CodeEditor*>() : nullptr;
-                                if (leftEd) {
-                                    leftEd->setPlainText(this->rightEditor->toPlainText());
-                                    leftEd->setObjectName(this->rightEditor->objectName());
-                                }
-                            }
+                            // Закрытие ЛЕВОЙ панели = просто возврат в однопанельный режим.
+                            // Раньше здесь текст правого редактора копировался в левый
+                            // и левой странице присваивался objectName правого файла.
+                            // Из-за этого две страницы получали ОДИН путь, и закрытие
+                            // одного файла крестиком закрывало/задевало оба документа.
                             this->btnSplitScreen->setChecked(false);
                             this->btnSplitScreen->clicked(false);
                         });
@@ -1642,9 +1783,15 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                             this->btnSplitScreen->clicked(false);
                         });
                     }
+                    this->m_rightToolbarGroup->setMinimumWidth(0);
+                    this->m_rightToolbarGroup->setMaximumWidth(QWIDGETSIZE_MAX);
                     this->m_rightToolbarGroup->setVisible(true);
 
                     // 6. Наполнение файлов и навигация для правого редактора
+                    this->m_rightEditorPath.clear();
+                    if (this->rightEditor && this->rightEditor->document()) {
+                        disconnect(this->rightEditor->document(), &QTextDocument::modificationChanged, this, nullptr);
+                    }
                     if (this->m_rightFileComboBox && ui->fileComboBox) {
                         this->m_rightFileComboBox->blockSignals(true);
                         this->m_rightFileComboBox->clear();
@@ -1673,19 +1820,69 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                             const QString content = in.readAll();
                             f.close();
 
+                            // Загрузка текста без ложной «звёздочки» модификации.
+                            // ВАЖНО: сигналы QTextDocument НЕ блокируем — QSyntaxHighlighter
+                            // подписан именно на contentsChange, и при blockSignals(true)
+                            // подсветка def/class полностью пропадала в правой панели.
+                            this->rightEditor->blockSignals(true);
                             this->rightEditor->setPlainText(content);
-                            this->rightEditor->setObjectName(targetPath);
+                            this->rightEditor->blockSignals(false);
+                            if (QTextDocument *rightDoc = this->rightEditor->document()) {
+                                // Сбрасываем флаг модификации, не глуша сигналы документа
+                                rightDoc->setModified(false);
+                            }
 
-                            // 1. Записываем путь в поле currentFilePath правого редактора (чтобы readLspResponse узнавал его)
-                            this->rightEditor->currentFilePath = targetPath;
+                            // Гарантированная перекраска синтаксиса (def/class/строки/числа)
+                            // Используем хайлайтер, сохранённый в свойстве редактора (соглашение проекта).
+                            const QVariant hlVar = this->rightEditor->property("jedi_highlighter");
+                            if (hlVar.isValid()) {
+                                if (PythonHighlighter *hl = hlVar.value<PythonHighlighter*>()) {
+                                    hl->rehighlight();
+                                }
+                            }
 
-                            // 2. Мгновенно подгружаем уже закэшированные ошибки/варнинги (плашка + волны + скроллбар)
+                            // 1. Привязываем правую панель к файлу: путь, [*] и переподписка сигналов
+                            this->bindRightEditorToPath(targetPath);
+
+                            // 2. Файл правой панели обязан быть в секции «Открытые документы»
+                            if (this->docMgr) {
+                                this->docMgr->ensureFileListed(targetPath);
+                            }
+
+                            // 3. Мгновенно подгружаем уже закэшированные ошибки/варнинги (плашка + волны + скроллбар)
                             this->applyDiagnosticsToEditor(this->rightEditor, targetPath);
 
-                            // 3. Отправляем файл в pylsp, чтобы получить свежую диагностику, если файл ещё не проверялся
+                            // 4. Отправляем файл в pylsp, чтобы получить свежую диагностику, если файл ещё не проверялся
                             this->sendLspDidOpenForFile(targetPath, content);
+
+                            // 5. Заголовок окна и подсветка строки — по файлу правой панели
+                            this->syncActivePaneTitle();
+
+                            // 6. Навигатор по функциям правой панели — символы этого файла
+                            this->refreshFunctionNavigators();
                         }
                     });
+
+                    // Навигатор по классам/функциям ПРАВОЙ панели (аналог comboDevice слева)
+                    if (this->m_rightFuncComboBox) {
+                        disconnect(this->m_rightFuncComboBox,
+                                   QOverload<int>::of(&QComboBox::currentIndexChanged),
+                                   this, nullptr);
+                        connect(this->m_rightFuncComboBox,
+                                QOverload<int>::of(&QComboBox::currentIndexChanged),
+                                this, [this](int index) {
+                            if (index <= 0) return; // Заголовок или пусто
+                            this->navigateToSymbol(this->m_rightFuncComboBox, this->rightEditor.data());
+                        });
+                    }
+
+                    // Ввод текста в правой панели тоже пересобирает навигатор (с дебаунсом)
+                    if (this->rightEditor) {
+                        disconnect(this->rightEditor, &CodeEditor::textChanged, this, nullptr);
+                        connect(this->rightEditor, &CodeEditor::textChanged, this, [this]() {
+                            if (this->m_symbolsDebounce) this->m_symbolsDebounce->start();
+                        });
+                    }
 
                     // Отслеживание каретки правого редактора в унифицированном формате
                     connect(this->rightEditor, &QPlainTextEdit::cursorPositionChanged, this, [this]() {
@@ -1697,6 +1894,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     });
 
                     emit this->m_rightFileComboBox->currentIndexChanged(this->m_rightFileComboBox->currentIndex());
+
+                    // Навигатор по функциям правой панели наполняется сразу после первого файла
+                    this->refreshFunctionNavigators();
 
                     // // 7. Строгое деление ширины 50 / 50
                     // ui->mainHorizontalSplitter->setStretchFactor(0, 1);
@@ -1747,6 +1947,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                     applyEqualSplit();
                     QTimer::singleShot(0, this, applyEqualSplit);
+
+                    // Отступы строки зависят от состава виджетов — пересчитываем
+                    QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
+
                     if (ui->search_panel && ui->search_panel->isVisible()) {
                         this->relocateSearchPanelToActiveEditor(false);
                     }
@@ -1766,6 +1970,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                     // 3. Скрываем управляющие элементы сплита на тулбаре
                     if (this->m_rightToolbarGroup) {
+                        // Скрытая группа НЕ должна занимать место в строке:
+                        // иначе она продолжает распирать тулбар, и правый край
+                        // окна уходит за границу экрана.
+                        this->m_rightToolbarGroup->setMaximumWidth(0);
                         this->m_rightToolbarGroup->setVisible(false);
                     }
                     if (this->m_btnCloseLeftPane) {
@@ -1802,18 +2010,98 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         this->rightEditor->deleteLater();
                         this->rightEditor = nullptr;
                     }
+                    this->m_rightEditorPath.clear();
 
                     // 5. Сворачиваем правую панель и возвращаем левой полную ширину
                     ui->widgetRightCharts->setVisible(false);
+
+                    // ВАЖНО: восстанавливаем политики размеров, снятые при включении сплита.
+                    // Раньше здесь оставалось setMaximumWidth(QWIDGETSIZE_MAX) + Ignored,
+                    // а размеры выставлялись как {this->width(), 0} — по ширине ОКНА,
+                    // хотя доступная ширина меньше на сайдбар (68) и левый док (300).
+                    ui->centralStackedWidget->setMinimumWidth(0);
+                    ui->centralStackedWidget->setMaximumWidth(QWIDGETSIZE_MAX);
                     ui->centralStackedWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-                    ui->mainHorizontalSplitter->setSizes(QList<int>({this->width(), 0}));
+
+                    // Скрытая правая панель не должна запрашивать НИ ОДНОГО пикселя:
+                    // минимальная/максимальная ширина 0 гарантирует, что сплиттер
+                    // не будет распирать окно даже при устаревших setSizes().
+                    ui->widgetRightCharts->setMinimumWidth(0);
+                    ui->widgetRightCharts->setMaximumWidth(0);
+                    ui->widgetRightCharts->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+
+                    // В однопанельном режиме правая половина должна ужиматься в ноль
+                    ui->mainHorizontalSplitter->setStretchFactor(0, 1);
+                    ui->mainHorizontalSplitter->setStretchFactor(1, 0);
                     ui->mainHorizontalSplitter->setCollapsible(0, false);
+                    ui->mainHorizontalSplitter->setCollapsible(1, true);
+
+                    // Доступную ширину берём у РОДИТЕЛЯ сплиттера: его собственная width()
+                    // в момент сворачивания ещё может содержать старое значение из сплит-режима.
+                    auto availableWidthFor = [this]() -> int {
+                        if (!ui->mainHorizontalSplitter) return 0;
+                        if (QWidget *parent = ui->mainHorizontalSplitter->parentWidget()) {
+                            const int pw = parent->width()
+                                           - parent->contentsMargins().left()
+                                           - parent->contentsMargins().right();
+                            if (pw > 0) return pw;
+                        }
+                        // Резерв: окно минус сайдбар минус левый док минус рамки/отступы
+                        int reserve = 68;
+                        if (ui->leftDockWidget && ui->leftDockWidget->isVisible()) {
+                            reserve += ui->leftDockWidget->width();
+                        }
+                        if (QWidget *cw = this->centralWidget()) {
+                            reserve += cw->contentsMargins().left() + cw->contentsMargins().right();
+                        }
+                        return qMax(100, this->width() - reserve);
+                    };
+
+                    auto applySinglePane = [this, availableWidthFor]() {
+                        if (!ui->mainHorizontalSplitter) return;
+
+                        // Правая половина окончательно в 0, левая — на всю доступную ширину
+                        ui->widgetRightCharts->setMaximumWidth(0);
+
+                        const int totalW = availableWidthFor();
+                        if (totalW <= 0) return;
+
+                        ui->mainHorizontalSplitter->setSizes(QList<int>({totalW, 0}));
+                        ui->mainHorizontalSplitter->updateGeometry();
+                    };
+
+                    applySinglePane();
+                    QTimer::singleShot(0, this, applySinglePane);
+                    QTimer::singleShot(50, this, applySinglePane);
+                    QTimer::singleShot(150, this, applySinglePane);
+
+                    // Пересчитываем геометрию сразу после смены политик
+                    if (ui->mainHorizontalSplitter->layout()) {
+                        ui->mainHorizontalSplitter->layout()->activate();
+                    }
+
+                    // Внешний (центральный) сплиттер тоже не должен запрашивать
+                    // ширину больше окна: иначе правый край уезжает за экран.
+                    if (QWidget *central = this->centralWidget()) {
+                        if (QSplitter *outer = qobject_cast<QSplitter*>(central)) {
+                            const int outerW = outer->width() > 0 ? outer->width()
+                                                                  : qMax(0, this->width());
+                            const int barW = outer->widget(0) ? outer->widget(0)->width() : 68;
+                            outer->setSizes(QList<int>({barW, qMax(0, outerW - barW)}));
+                        }
+                    }
 
                     // Разворачиваем панель поиска на всю ширину с полным набором кнопок и подписей
                     if (wasSearchOpen) {
                         ui->search_panel->setVisible(true);
                         this->relocateSearchPanelToActiveEditor(false);
                     }
+
+                    // Возвращаемся к заголовку файла левой панели
+                    this->syncActivePaneTitle();
+
+                    // Пересчитываем отступы строки: состав виджетов изменился
+                    QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
 
                 }
             });
@@ -2102,6 +2390,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     if (ui->widget_3)
     {
         ui->widget_3->setFixedHeight(25); // Ваша оригинальная компактная высота
+
+        // Горизонтально строка должна свободно сжиматься: иначе её минимальная
+        // ширина (fileComboBox + comboDevice + кнопки сплита с жёсткими width)
+        // раздувает окно шире монитора и правый край уходит за экран.
+        ui->widget_3->setMinimumWidth(0);
+        ui->widget_3->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 
         // 1. Аппаратно разрешаем виджету иметь собственный фон, перебивая правила Fusion
         ui->widget_3->setAttribute(Qt::WA_StyledBackground, true);
@@ -2796,13 +3090,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     connect(ui->treeView, &QTreeView::doubleClicked, this, &Neuro_programm::onFileDoubleClicked);
 
     // 3. Коннект кнопки закрытия текущего файла
-    connect(ui->btnCloseFile, &QPushButton::clicked, this, [this]()
-            {
-        qDebug() << ">>> [КЛИК] Запрос на закрытие текущей вкладки с кодом...";
-
-        // Принудительно вызываем наш отлаженный метод закрытия!
-        this->onCloseCurrentFileClicked();
-    });
+    // ВНИМАНИЕ: единственный обработчик btnCloseFile подключается ниже —
+    // onCloseFileButtonClicked() (учитывает путь документа, реестр DocumentManager
+    // и активную панель сплита). Ранее здесь была ещё одна подписка на
+    // onCloseCurrentFileClicked(), из-за чего ОДИН клик закрывал ДВА файла:
+    // сначала страницу по индексу стека, затем строку по currentRow() списка.
+    // Не добавляйте сюда второй connect к btnCloseFile.
 
     // =========================================================================
     // СИНХРОНИЗИРОВАННЫЙ СМАРТ-КОННЕКТ КОМБОБОКСА (ФИНАЛЬНАЯ ИНТЕГРАЦИЯ С DOC_MGR)
@@ -3204,9 +3497,13 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     // 2. Настраиваем пропорции главного горизонтального сплиттера
     if (ui->mainHorizontalSplitter) {
-        // Первое число (1000) — ширина левой области (код/пульт параметров)
-        // Второе число (0) — ширина правой области (наши графики)
-        ui->mainHorizontalSplitter->setSizes(QList<int>({1000, 0}));
+        // Правую область (графики) схлопываем в 0.
+        // Ширину берём у самого сплиттера: константа 1000 при узком окне
+        // выдавливала правый край за пределы экрана.
+        const int startW = ui->mainHorizontalSplitter->width() > 0
+                               ? ui->mainHorizontalSplitter->width()
+                               : qMax(0, this->width() - 68);
+        ui->mainHorizontalSplitter->setSizes(QList<int>({startW, 0}));
 
         // Запрещаем пользователю случайно "захлопнуть" левую область кода мышкой в ноль
         ui->mainHorizontalSplitter->setCollapsible(0, false);
@@ -3283,6 +3580,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         if (dSpin) dSpin->setStyle(new BreezeFlatStyle(dSpin->style()));
     }
 
+    // ВАЖНО: никаких сетевых запросов к Ollama при старте/открытии чата.
+    // Модели не должны загружаться в память автоматически. Статичное приветствие
+    // выводится локально, без обращения к LLM.
     sendInitialWelcomeRequest();
 
     this->applyGlobalFonts();
@@ -3458,44 +3758,17 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     // --- В КОНЦЕ КОНСТРУКТОРА В neuro_programm.cpp ---
     // --- ВНУТРИ КОНСТРУКТОРА В neuro_programm.cpp ---
+    // --- Дебаунс пересборки навигатора по функциям (чтобы не тормозить при вводе) ---
+    this->m_symbolsDebounce = new QTimer(this);
+    this->m_symbolsDebounce->setSingleShot(true);
+    this->m_symbolsDebounce->setInterval(200);
+    connect(this->m_symbolsDebounce, &QTimer::timeout, this, &Neuro_programm::refreshFunctionNavigators);
+
     connect(ui->comboDevice, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
         if (index <= 0) return; // Пропускаем заголовок "Навигация по функциям..."
 
-        // 1. Извлекаем номер строки, сохраненный в UserRole
-        QVariant lineData = ui->comboDevice->itemData(index);
-        if (!lineData.isValid()) return;
-        int targetLine = lineData.toInt();
-
-        // 2. ИСПРАВЛЕННЫЙ ПОИСК РЕДАКТОРА: Ищем строго на текущей активной странице стека
-        QWidget *currentPage = ui->centralStackedWidget->currentWidget();
-        if (!currentPage) return;
-
-        // Сначала пробуем взять виджет напрямую, если страница и есть сам редактор
-        currentEditor = qobject_cast<CodeEditor*>(currentPage);
-
-        // Если страница — это контейнер (как у вас в onFileDoubleClicked), ищем внутри неё
-        if (!currentEditor) {
-            currentEditor = currentPage->findChild<CodeEditor*>();
-        }
-
-        // 3. ЕСЛИ РЕДАКТОР НАЙДЕН — НАПРАВЛЯЕМ КАРЕТКУ И СКРОЛЛ НА СТРОКУ
-        if (currentEditor) {
-            qDebug() << ">>> [НАВИГАТОР СРАБОТАЛ] Перехожу на строку:" << targetLine;
-
-            QTextCursor cursor = currentEditor->textCursor();
-            QTextBlock block = currentEditor->document()->findBlockByLineNumber(targetLine);
-
-            if (block.isValid()) {
-                cursor.setPosition(block.position()); // Перемещаем позицию каретки под деф/класс
-                currentEditor->setTextCursor(cursor); // Обновляем курсор на холсте
-
-                // Смарт-фокус: плавно центрируем строку на экране и возвращаем фокус клавиатуры
-                currentEditor->centerCursor();
-                currentEditor->setFocus();
-            }
-        } else {
-            qWarning() << ">>> [НАВИГАТОР ОШИБКА] Активный CodeEditor на текущей вкладке не найден!";
-        }
+        // Переход всегда выполняется в редакторе левой панели — комбобокс описывает именно её
+        this->navigateToSymbol(ui->comboDevice, this->getLeftPaneEditor());
     });
 
     if (this->currentOpenProjectPath.isEmpty())
@@ -3784,9 +4057,13 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     qDebug() << ">>> [MLOps TOOLBAR]: МЕНЮ -> Открываю Термоконтроль асинхронного двигателя (Индекс 0).";
 
                     if (ui->widgetRightCharts && ui->widgetRightCharts->isVisible()) {
-                        ui->mainHorizontalSplitter->setSizes(QList<int>({1000, 0}));
+                        const int splitW = ui->mainHorizontalSplitter && ui->mainHorizontalSplitter->width() > 0
+                                               ? ui->mainHorizontalSplitter->width()
+                                               : qMax(0, this->width() - 68);
+                        ui->mainHorizontalSplitter->setSizes(QList<int>({splitW, 0}));
                         ui->widgetRightCharts->setVisible(false);
                         ui->mainHorizontalSplitter->setCollapsible(0, false);
+                        ui->mainHorizontalSplitter->setCollapsible(1, true);
                     }
 
                     if (ui->centralStackedWidget) ui->centralStackedWidget->setCurrentIndex(0);
@@ -6287,6 +6564,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 ui->fileComboBox->setCurrentIndex(comboIdx); // Активирует штатную логику комбобокса
             }
         }
+
+        // Клик по списку означает работу с левой панелью — переводим туда активность
+        if (this->rightEditor && m_activeEditor == this->rightEditor) {
+            m_activeEditor = nullptr;
+        }
+        this->syncActivePaneTitle();
     });
 
     // Б) Выбрали элемент в верхнем выпадающем fileComboBox
@@ -6305,6 +6588,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             if (!foundItems.isEmpty()) {
                 ui->openFilesListWidget->setCurrentItem(foundItems.first());
             }
+
+            // Выбор из комбобокса относится к левой панели — заголовок следует за ней
+            if (this->rightEditor && m_activeEditor == this->rightEditor) {
+                m_activeEditor = nullptr;
+            }
+            this->syncActivePaneTitle();
         }
     });
 
@@ -6331,6 +6620,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 ui->fileComboBox->blockSignals(false);
             }
         }
+
+        // Клик по списку означает работу с левой панелью — переводим туда активность
+        if (this->rightEditor && m_activeEditor == this->rightEditor) {
+            m_activeEditor = nullptr;
+        }
+        this->syncActivePaneTitle();
     });
 
     // Б) Выбрали элемент в верхнем выпадающем fileComboBox
@@ -6353,6 +6648,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     ui->openFilesListWidget->setCurrentItem(foundItems.first());
                 }
             }
+
+            // Выбор из комбобокса относится к левой панели — синхронизируем заголовок панели
+            this->syncActivePaneTitle();
         }
     });
 
@@ -6430,6 +6728,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 if (ui->search_panel && ui->search_panel->isVisible()) {
                     this->relocateSearchPanelToActiveEditor(false);
                 }
+                // Заголовок окна и выделение в «Открытые документы» следуют за активной панелью сплита
+                this->syncActivePaneTitle();
             }
         }
     });
@@ -7231,12 +7531,28 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         editor->setLineWrapMode(QPlainTextEdit::NoWrap);
         editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
-        PythonHighlighter *highlighter = new PythonHighlighter(editor->document());
+        // CodeEditor уже создал PythonHighlighter в конструкторе (m_highlighter).
+        // Второй QSyntaxHighlighter на том же QTextDocument затирает форматы первого,
+        // из-за чего пропадает подсветка def/class. Переиспользуем существующий.
+        PythonHighlighter *highlighter = editor->document()
+                                             ? editor->document()->findChild<PythonHighlighter*>()
+                                             : nullptr;
+        if (!highlighter && editor->document()) {
+            highlighter = new PythonHighlighter(editor->document());
+        }
         editor->setProperty("jedi_highlighter", QVariant::fromValue(highlighter));
+        if (highlighter) highlighter->rehighlight();
 
         // Отключаем старые коннекты
         disconnect(editor, nullptr, this, nullptr);
         this->attachOverviewScrollBar(editor);
+
+        // Миникарта в однопанельном режиме видна сразу при открытии файла.
+        if (!(this->btnSplitScreen && this->btnSplitScreen->isChecked())) {
+            editor->setMinimapEnabled(this->btnMinimapToggle ? this->btnMinimapToggle->isChecked() : true);
+        } else {
+            editor->setMinimapEnabled(false);
+        }
 
         // 1. Блокируем сигналы редактора И документа на время начитки текста
         editor->blockSignals(true);
@@ -7259,6 +7575,10 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
 
         // 3. Подключаем стандартные слоты
         connect(editor, &CodeEditor::textChanged, this, &Neuro_programm::onCurrentFileTextChanged);
+        // Навигатор по функциям пересобирается с дебаунсом — чтобы новая def/class появилась в списке
+        connect(editor, &CodeEditor::textChanged, this, [this]() {
+            if (this->m_symbolsDebounce) this->m_symbolsDebounce->start();
+        });
         //this->updateFunctionNavigator(editor);
         connect(editor, &CodeEditor::cursorPositionChanged, this, &Neuro_programm::updateCursorPositionIndicator);
 
@@ -7267,9 +7587,14 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         // когда пользователь вводит текст (true) или нажимает Ctrl+Z до исходного состояния (false).
         if (editor->document()) {
             connect(editor->document(), &QTextDocument::modificationChanged, this, [this, filePath](bool modified) {
-                this->setWindowModified(modified);
                 if (this->docMgr) {
                     this->docMgr->handleDocumentModificationChanged(filePath, modified);
+                    // [*] в шапке — только если изменён документ активной панели
+                    if (getActivePaneFilePath() == filePath) {
+                        this->setWindowModified(modified);
+                    }
+                } else {
+                    this->setWindowModified(modified);
                 }
             });
         }
@@ -7466,13 +7791,22 @@ void Neuro_programm::onCloseCurrentFileClicked()
     int placeholderIndex = this->property("placeholderIndex").toInt();
 
     for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
-        if (i != 0 && i != 1 && i != placeholderIndex) {
-            QWidget *w = ui->centralStackedWidget->widget(i);
-            if (w && !w->objectName().isEmpty()) {
-                hasAnyOpenedFiles = true;
-                lastFileIndex = i; // Запоминаем индекс последней живой вкладки
-            }
+        if (i == 0 || i == 1 || i == placeholderIndex) continue;
+
+        QWidget *w = ui->centralStackedWidget->widget(i);
+        if (!w) continue;
+
+        const QString objName = w->objectName().trimmed();
+        // Пустые имена и служебные/заглушечные страницы открытыми документами не считаем
+        if (objName.isEmpty()
+            || objName == QStringLiteral("JETBRAINS_PLACEHOLDER")
+            || objName == QStringLiteral("MAIN_SCREEN")
+            || objName == QStringLiteral("AI_CHAT_SCREEN")) {
+            continue;
         }
+
+        hasAnyOpenedFiles = true;
+        lastFileIndex = i; // Запоминаем индекс последней живой вкладки
     }
 
     // А. ЕСЛИ РЕАЛЬНЫХ ФАЙЛОВ БОЛЬШЕ НЕ ОСТАЛОСЬ — ЖЕСТКО СБРАСЫВАЕМ ИНТЕРФЕЙС В СТАРТ
@@ -7487,13 +7821,19 @@ void Neuro_programm::onCloseCurrentFileClicked()
             ui->comboDevice->blockSignals(false);
         }
 
-        // Возвращаем верхний комбобокс в штатный плейсхолдер "<нет документа>"
+        // Нет открытых файлов: комбобокс и список «Открытые документы» остаются ПУСТЫМИ.
+        // Никаких пунктов-заглушек («<нет документа>», имя плейсхолдера) здесь быть не должно.
         if (ui->fileComboBox) {
             ui->fileComboBox->blockSignals(true);
             ui->fileComboBox->clear();
-            ui->fileComboBox->addItem(QStringLiteral("<нет документа>"), -1);
-            ui->fileComboBox->setCurrentIndex(0);
+            ui->fileComboBox->setCurrentIndex(-1);
             ui->fileComboBox->blockSignals(false);
+        }
+
+        if (ui->openFilesListWidget) {
+            ui->openFilesListWidget->blockSignals(true);
+            ui->openFilesListWidget->clear();
+            ui->openFilesListWidget->blockSignals(false);
         }
 
         // Деактивируем крестик закрытия
@@ -7529,6 +7869,12 @@ void Neuro_programm::onCloseCurrentFileClicked()
         }
 
         updateCustomTitle("");
+
+        // Реестр документов тоже пуст: любая последующая синхронизация заголовка
+        // больше не сможет вернуть закрытые имена в комбобокс/список.
+        if (this->docMgr) {
+            this->docMgr->purgeServiceEntries();
+        }
     }
     // Б. ЕСЛИ ЕСТЬ ДРУГИЕ ОТКРЫТЫЕ ФАЙЛЫ — ПЕРЕКЛЮЧАЕМСЯ НА ПОСЛЕДНИЙ АКТИВНЫЙ
     else {
@@ -7998,6 +8344,37 @@ void Neuro_programm::sendChatMessageToAI()
 {
     QString userQuery = ui->inputChatText->toPlainText().trimmed();
     if (userQuery.isEmpty()) return;
+
+    // =========================================================
+    // 0. ПРОВЕРКА: модель должна быть загружена в память вручную.
+    // Если она не загружена — НЕ шлём запрос в Ollama (иначе он скрыто
+    // загрузит модель и резко нарастит потребление памяти). Выводим
+    // диагностическое сообщение и просим загрузить модель из меню.
+    // =========================================================
+    const QString chatModel = QStringLiteral("qwen-chat-7b");
+    if (!m_aiManager || !m_aiManager->isModelLoaded(chatModel)) {
+        qWarning().noquote() << QStringLiteral("[AI] Чат: модель %1 не загружена в память — запрос отменён").arg(chatModel);
+
+        ui->chatLogWidget->append(
+            "<div style='margin: 8px 0 12px 0; padding: 10px 14px; background-color: #fff4e5; "
+            "border: 1px solid #f0b878; border-radius: 8px; color: #8a5a00; font-size: 13px;'>"
+            "<b>⚠ Модель ИИ не загружена в память.</b><br>"
+            "Чтобы отправить запрос, сначала загрузите модель "
+            "<b>qwen-chat-7b</b> из меню кнопки ИИ-моделей на панели инструментов "
+            "(справа от кнопки миникарты)."
+            "</div>");
+        ui->chatLogWidget->moveCursor(QTextCursor::End);
+
+        // Сообщение пользователя оставляем в поле ввода, чтобы не потерять текст.
+        if (ui->inputChatText) {
+            ui->inputChatText->setEnabled(true);
+            ui->inputChatText->setFocus();
+        }
+        if (ui->btnSendChat) {
+            ui->btnSendChat->setEnabled(true);
+        }
+        return;
+    }
 
     ui->chatLogWidget->setReadOnly(true);
     ui->chatLogWidget->setLineWrapMode(QTextEdit::WidgetWidth);
@@ -8597,17 +8974,14 @@ void Neuro_programm::openRecentProject()
 
 void Neuro_programm::saveCurrentActiveFile()
 {
-    // 1. Извлекаем указатель на текущую активную страницу в centralStackedWidget
-    QWidget *currentPage = ui->centralStackedWidget->currentWidget();
-    if (!currentPage) return;
-
-    // 2. Ищем объект текстового редактора CodeEditor внутри этой страницы
-    CodeEditor *editor = currentPage->findChild<CodeEditor*>();
+    // 1. Редактор АКТИВНОЙ панели: правая половина сплита либо текущая страница стека
+    CodeEditor *editor = getActivePaneEditor();
     if (!editor) return;
 
-    // Получаем абсолютный путь к текущему файлу, сохраненный в свойствах редактора
-    QString filePath = editor->currentFilePath;
-    if (filePath.isEmpty()) return;
+    // 2. Абсолютный путь берём из свойств редактора (у правой панели он выставлен bindRightEditorToPath)
+    QString filePath = editor->currentFilePath.trimmed();
+    if (filePath.isEmpty()) filePath = editor->objectName().trimmed();
+    if (filePath.isEmpty() || filePath == "MAIN_SCREEN" || filePath == "AI_CHAT_SCREEN") return;
 
     // 3. ФИЗИЧЕСКАЯ ЗАПИСЬ ОБНОВЛЕННОГО КОДА НА ДИСК
     QFile file(filePath);
@@ -8632,6 +9006,13 @@ void Neuro_programm::saveCurrentActiveFile()
 
         // Дополнительно сбрасываем звездочку модификации в заголовке вкладки
         setFileModifiedState(editor, false);
+
+        // Гасим звёздочку в заголовке окна и в секции «Открытые документы»
+        if (this->docMgr) {
+            this->docMgr->clearModifiedState(filePath);
+        }
+        this->setWindowModified(false);
+        this->syncActivePaneTitle();
 
         if (this->statusBar())
         {
@@ -8658,49 +9039,75 @@ void Neuro_programm::saveAllProjectChanges()
     // (Используем метод автосохранения, который мы писали ранее)
     save_project_config();
 
-    // ШАГ Б. Циклом обходим абсолютно ВСЕ открытые текстовые вкладки в нашей IDE
-    int totalPages = ui->fileComboBox->count();
+    // ШАГ Б. Сохраняем ВСЕ открытые документы: левый стек редакторов + правую панель сплита
     int savedFilesCount = 0;
 
-    for (int i = 2; i < totalPages; ++i) // Стартуем с индекса 2, пропуская Панель ИИ и Чат
-    {
-        QString filePath = ui->fileComboBox->itemData(i).toString();
-        if (filePath.isEmpty() || filePath == "AI_CHAT_SCREEN") continue;
+    auto saveEditorToDisk = [&savedFilesCount](CodeEditor *editor) -> bool {
+        if (!editor) return false;
 
-        QWidget *pageWidget = ui->centralStackedWidget->widget(i);
-        if (!pageWidget) continue;
+        QString filePath = editor->currentFilePath.trimmed();
+        if (filePath.isEmpty()) filePath = editor->objectName().trimmed();
+        if (filePath.isEmpty() || filePath == "MAIN_SCREEN" || filePath == "AI_CHAT_SCREEN")
+            return false;
 
-        QPlainTextEdit *editor = pageWidget->findChild<QPlainTextEdit*>();
-        if (!editor) continue;
-
-        // Перезаписываем очередной текстовый файл на жесткий диск
         QFile file(filePath);
-        for (int i = 2; i < totalPages; ++i)
-        {
-            // ... ваш код извлечения путей и записи out << editor->toPlainText(); file.close(); ...
-
-            if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                QTextStream out(&file);
-                out.setEncoding(QStringConverter::Utf8);
-                out << editor->toPlainText();
-                file.close();
-                savedFilesCount++;
-
-                // =================================================================
-                // ОЧИСТКА ЗВЁЗДОЧЕК ДЛЯ ВСЕХ СОХРАНЕННЫХ ФАЙЛОВ ПОДРЯД
-                // =================================================================
-                QString currentName = ui->fileComboBox->itemText(i);
-                if (currentName.endsWith("*")) {
-                    QString cleanName = currentName.left(currentName.length() - 1);
-                    ui->fileComboBox->setItemText(i, cleanName);
-                    if (ui->openFilesListWidget->item(i)) {
-                        ui->openFilesListWidget->item(i)->setText(cleanName);
-                    }
-                }
-            }
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            qCritical() << "[СОХРАНИТЬ ВСЁ] Не удалось открыть файл для записи:" << filePath;
+            return false;
         }
 
+        QTextStream out(&file);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        out.setEncoding(QStringConverter::Utf8);
+#else
+        out.setCodec("UTF-8");
+#endif
+        out << editor->toPlainText();
+        file.close();
+        ++savedFilesCount;
+        return true;
+    };
+
+    // Б.1. Все страницы левого стека (индексы 0 и 1 — сервисные экраны)
+    if (ui && ui->centralStackedWidget) {
+        for (int i = 2; i < ui->centralStackedWidget->count(); ++i) {
+            QWidget *pageWidget = ui->centralStackedWidget->widget(i);
+            if (!pageWidget) continue;
+
+            CodeEditor *editor = pageWidget->findChild<CodeEditor*>();
+            if (!editor) continue;
+
+            QString filePath = editor->currentFilePath.trimmed();
+            if (filePath.isEmpty()) filePath = pageWidget->objectName().trimmed();
+            if (filePath.isEmpty() || filePath == "AI_CHAT_SCREEN") continue;
+
+            if (saveEditorToDisk(editor)) {
+                editor->setChangesAsSaved();
+                editor->document()->setModified(false);
+                if (this->docMgr) {
+                    this->docMgr->clearModifiedState(filePath); // гасим "*" в списке и комбобоксе
+                }
+                this->validatePythonSyntax(filePath);
+            }
+        }
     }
+
+    // Б.2. Правый редактор сплита (если открыт и привязан к реальному файлу)
+    if (this->rightEditor && !this->m_rightEditorPath.isEmpty() && this->m_rightEditorPath != "AI_CHAT_SCREEN") {
+        const QString rightPath = this->m_rightEditorPath;
+        if (saveEditorToDisk(this->rightEditor)) {
+            this->rightEditor->setChangesAsSaved();
+            this->rightEditor->document()->setModified(false);
+            if (this->docMgr) {
+                this->docMgr->clearModifiedState(rightPath);
+            }
+            this->validatePythonSyntax(rightPath);
+        }
+    }
+
+    // Б.3. Единая перерисовка шапки и сброс маркера [*] окна
+    this->setWindowModified(false);
+    this->syncActivePaneTitle();
 
     // ШАГ В. Выводим комплексный системный отчет об успешном сохранении всей рабочей среды
     QString summaryMessage = QString("💾 Сохранено файлов: %1. Конфигурация .pystudio обновлена.").arg(savedFilesCount);
@@ -8719,10 +9126,16 @@ void Neuro_programm::onCurrentFileTextChanged()
         return;
 
     bool isModified = editor->document()->isModified();
-    this->setWindowModified(isModified);
 
+    // [*] в системной шапке зажигаем только для активного документа —
+    // правка в неактивной панели не должна помечать чужой файл в заголовке.
     if (this->docMgr) {
         this->docMgr->handleDocumentModificationChanged(absoluteFilePath, isModified);
+        if (getActivePaneFilePath() == absoluteFilePath) {
+            this->setWindowModified(isModified);
+        }
+    } else {
+        this->setWindowModified(isModified);
     }
 }
 
@@ -9396,7 +9809,12 @@ void Neuro_programm::readLspResponse()
                 DiagnosticIssue issue;
                 issue.line = startLine;
                 issue.column = startChar;
+                issue.endLine = end.value("line").toInt(startLine);
+                issue.endColumn = endChar;
                 issue.message = message;
+                issue.code = errorBlock.code;
+                issue.source = diagObj.value("source").toString();
+                issue.severity = severity;
                 issue.isError = (severity == 1);
                 cached.overlayIssues.push_back(issue);
             }
@@ -9609,6 +10027,13 @@ QString Neuro_programm::getCurrentOpenFilePath() const
 
 void Neuro_programm::updateTabName()
 {
+    // ЕДИНЫЙ МАРШРУТ: заголовок строится по файлу АКТИВНОЙ панели (левой или правой в сплите).
+    // Устаревший формат "name [*] — PyTorch Studio" здесь больше не формируется.
+    if (this->docMgr) {
+        this->syncActivePaneTitle();
+        return;
+    }
+
     QWidget *currentPage = ui->centralStackedWidget->currentWidget();
     if (!currentPage) {
         this->setWindowTitle("pytorch-studio");
@@ -10075,106 +10500,24 @@ void Neuro_programm::sendInitialWelcomeRequest()
     // Динамически ищем элементы ввода в ОЗУ, защищаясь от nullptr
     QTextEdit *chatInput = ui->centralwidget->findChild<QTextEdit*>("inputChatText");
     QPushButton *chatSendBtn = ui->centralwidget->findChild<QPushButton*>("btnSendChat");
+    QTextBrowser *chatLog = ui->centralwidget->findChild<QTextBrowser*>("chatLogWidget");
 
-    // Блокируем интерфейс, пока ИИ не поприветствует пользователя
-    if (chatInput) chatInput->setEnabled(false);
-    if (chatSendBtn) chatSendBtn->setEnabled(false);
+    // Никаких сетевых запросов к Ollama: приветствие выводится локально.
+    // Это гарантирует, что модель НЕ загружается в память при открытии приложения/чата.
+    if (chatInput) chatInput->setEnabled(true);
+    if (chatSendBtn) chatSendBtn->setEnabled(true);
 
-    // 1. Формируем жесткую системную инструкцию
-    QString systemInstruction =
-        "Ты встроенный ИИ-помощник в среде 'PyTorch Studio'. Твоя цель помогать пользователю "
-        "проектировать, исправлять ошибки и настраивать обучение нейросетей PyTorch. "
-        "Сейчас чат только что открылся. Напиши короткое, дружелюбное стартовое приветствие для пользователя "
-        "длиной не более 2-3 предложений. Предложи свою помощь по коду PyTorch или настройкам сети.";
+    if (chatLog) {
+        chatLog->append(
+            "<font color='#232629'><b>ИИ-Ассистент:</b><br>"
+            "Привет! Я локальный ИИ-помощник PyTorch Studio. Помогу с кодом PyTorch, "
+            "исправлением ошибок и настройкой обучения нейросетей. "
+            "Чтобы я мог отвечать, загрузите модель из меню кнопки ИИ-моделей на панели инструментов."
+            "</font><br>");
+        chatLog->moveCursor(QTextCursor::End);
+    }
 
-    // 2. Сборка JSON пакета для Ollama
-    QJsonObject requestBody;
-    requestBody["model"] = "qwen-chat-7b"; // ИСПРАВЛЕНО: имя зарегистрированной модели чата
-    requestBody["stream"] = false;
-
-    QJsonArray messagesArray;
-
-    // Системный промпт
-    QJsonObject systemMessage;
-    systemMessage["role"] = "system";
-    systemMessage["content"] = systemInstruction;
-    messagesArray.append(systemMessage);
-
-    // Добавляем стартовый триггер от роли user, чтобы модель сформировала ответ
-    QJsonObject userTrigger;
-    userTrigger["role"] = "user";
-    userTrigger["content"] = "Привет! Представься и поздоровайся со мной.";
-    messagesArray.append(userTrigger);
-
-    requestBody["messages"] = messagesArray;
-
-    QJsonDocument jsonDoc(requestBody);
-    QByteArray jsonData = jsonDoc.toJson();
-
-    // 3. Отправка запроса в Ollama
-    QNetworkAccessManager *networkManager = new QNetworkAccessManager(this);
-    QUrl apiUrl("http://127.0.0.1:11434/api/chat"); // Надежный адрес по IPv4
-    QNetworkRequest request(apiUrl);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-
-    QNetworkReply *reply = networkManager->post(request, jsonData);
-
-    // 4. Обработка ответа
-    connect(reply, &QNetworkReply::finished, this, [this, reply, networkManager]() {
-        QTextEdit *safeInput = ui->centralwidget->findChild<QTextEdit*>("inputChatText");
-        QPushButton *safeSendBtn = ui->centralwidget->findChild<QPushButton*>("btnSendChat");
-        QTextBrowser *safeChatLog = ui->centralwidget->findChild<QTextBrowser*>("chatLogWidget");
-
-        // Разблокируем интерфейс для работы
-        if (safeInput) {
-            safeInput->setEnabled(true);
-            safeInput->setFocus();
-        }
-        if (safeSendBtn) {
-            safeSendBtn->setEnabled(true);
-        }
-
-        // Очищаем маркер ожидания подключения
-        if (safeChatLog && !safeChatLog->toPlainText().isEmpty()) {
-            QTextCursor cursor = safeChatLog->textCursor();
-            cursor.movePosition(QTextCursor::End);
-            cursor.select(QTextCursor::LineUnderCursor);
-            if (cursor.selectedText().contains("подключается")) {
-                cursor.removeSelectedText();
-                cursor.deletePreviousChar();
-            }
-        }
-
-        // Разбор ответа от Ollama
-        if (reply->error() == QNetworkReply::NoError) {
-            QByteArray rawResponse = reply->readAll();
-            QJsonObject responseObj = QJsonDocument::fromJson(rawResponse).object();
-            QJsonObject messageObj = responseObj["message"].toObject();
-            QString aiWelcome = messageObj["content"].toString().trimmed();
-
-            if (!aiWelcome.isEmpty() && safeChatLog) {
-                safeChatLog->append("<font color='#232629'><b>ИИ-Ассистент:</b><br>" +
-                                    aiWelcome.toHtmlEscaped().replace("\n", "<br>") + "</font><br>");
-            }
-        } else {
-            // Вывод реальной сетевой ошибки в лог для отладки
-            qCritical() << "❌ [OLLAMA INIT ERROR]:" << reply->errorString()
-                        << "HTTP status:" << reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()
-                        << "Response body:" << reply->readAll();
-
-            if (safeChatLog) {
-                safeChatLog->append("<font color='#cc0000'><b>ИИ: Ошибка инициализации.</b> Локальная служба Ollama не отвечает. "
-                                    "Запустите сервер через терминал: <i>'sudo systemctl start ollama'</i></font><br>");
-            }
-        }
-
-        if (safeChatLog) {
-            safeChatLog->moveCursor(QTextCursor::End);
-        }
-
-        reply->deleteLater();
-        networkManager->deleteLater();
-    });
+    if (chatInput) chatInput->setFocus();
 }
 
 QString Neuro_programm::parseMarkdownCodeBlocks(const QString &rawText)
@@ -10800,7 +11143,19 @@ void Neuro_programm::applyGlobalFonts()
                                                                                                                                                                         "   border-radius: 4px; "
                                                                                                                                                                         "}";
 
-    qApp->setStyleSheet(globalStyle);
+    // =========================================================================
+    // ЕДИНАЯ ТЕМА СКРОЛЛБАРОВ РЕДАКТОРА
+    // Вертикальный и горизонтальный скроллбары во ВСЕХ панелях (левой и правой)
+    // должны выглядеть одинаково, поэтому стиль строится из одной структуры и
+    // накатывается последним, чтобы его не затёрли локальные setStyleSheet("").
+    // =========================================================================
+    const ScrollBarTheme scrollBarTheme = isDark ? ScrollBarTheme::dark() : ScrollBarTheme::light();
+    const QString appStyleSheet = globalStyle + editorScrollBarStyleSheet(scrollBarTheme);
+
+    // Строго один цвет для ВСЕХ проводов отступов (indent guides) в обеих темах.
+    CodeEditor::setIndentGuideColor(isDark ? QColor(0x3c, 0x43, 0x4a) : QColor(0xc2, 0xc8, 0xd0));
+
+    qApp->setStyleSheet(appStyleSheet);
 
     // =========================================================================
     // 3. АППАРАТНЫЙ ОБХОД И СБРОС СТИЛЕЙ БЛОКИРОВЩИКОВ
@@ -10855,6 +11210,10 @@ void Neuro_programm::applyGlobalFonts()
         QApplication::sendEvent(widget, &event);
         widget->update();
     }
+
+    // Повторно накатываем общую тему: цикл выше очищает локальные styleSheet(),
+    // и скроллбары обоих редакторов должны получить единый стиль последними.
+    qApp->setStyleSheet(appStyleSheet);
     qApp->processEvents();
 }
 
@@ -10939,6 +11298,9 @@ void Neuro_programm::updateWidget3Padding()
         currentDockWidth += 28;
     }
 
+    // Стиль плоского комбобокса нужен и внутри, и вне блока создания layout
+    QString flatComboStyle;
+
     // 2. Извлекаем или принудительно создаем горизонтальный макет
     QHBoxLayout *layout = qobject_cast<QHBoxLayout*>(ui->widget_3->layout());
     if (!layout) {
@@ -10953,7 +11315,7 @@ void Neuro_programm::updateWidget3Padding()
         QPushButton *anyButton = ui->widget_3->findChild<QPushButton*>();
 
         // СТИЛЬ ПОЛНОСТЬЮ ПЛОСКИХ КОМБОБОКСОВ С ПРИНУДИТЕЛЬНОЙ СТРЕЛОЧКОЙ
-        QString flatComboStyle =
+        flatComboStyle =
                 "QComboBox {"
                 "    border: 1px solid transparent;"
                 "    background-color: rgba(0, 0, 0, 0);" // Прозрачный фон
@@ -11026,8 +11388,46 @@ void Neuro_programm::updateWidget3Padding()
         layout->addStretch();
     }
 
-    // 3. Применяем проверенный динамический отступ
-    layout->setContentsMargins(currentDockWidth, 0, 0, 0);
+    // 2.1. БЕЗУСЛОВНОЕ оформление навигатора (блок выше в `if (!layout)` не выполняется:
+    //      у widget_3 уже есть QHBoxLayout из .ui, поэтому comboDevice оставался 90 px и без стиля).
+    if (QComboBox *deviceCombo = ui->widget_3->findChild<QComboBox*>("comboDevice")) {
+        deviceCombo->setStyleSheet(flatComboStyle);
+        // Снимаем жёсткий зажим maximumSize(90) из .ui.
+        // ВАЖНО: НЕ ставим setFixedWidth — жёсткая ширина вместе с левым отступом под док
+        // раздувала минимальную ширину всей строки, и правый край окна уезжал за экран.
+        deviceCombo->setMinimumWidth(90);
+        deviceCombo->setMaximumWidth(220);
+        deviceCombo->setSizeAdjustPolicy(QComboBox::AdjustToContentsOnFirstShow);
+        deviceCombo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        deviceCombo->setToolTip(QStringLiteral("Навигация по классам и функциям текущего файла"));
+        // Длинные имена функций должны читаться целиком
+        deviceCombo->setMinimumContentsLength(18);
+        if (deviceCombo->view()) {
+            deviceCombo->view()->setTextElideMode(Qt::ElideNone);
+        }
+    }
+
+    // 3. Динамический отступ выравнивает строку по левому краю редактора, но не должен
+    //    съедать всю ширину окна (иначе строка становится шире окна и правый край уезжает).
+    //    Оцениваем, сколько реально нужно строке, и при нехватке места отступ убираем.
+    int requiredRowWidth = 0;
+    if (layout) {
+        for (int i = 0; i < layout->count(); ++i) {
+            QWidget *w = layout->itemAt(i) ? layout->itemAt(i)->widget() : nullptr;
+            if (w && w->isVisible()) {
+                requiredRowWidth += qMax(0, w->minimumSizeHint().width());
+            }
+        }
+    }
+
+    int margin = currentDockWidth;
+    const int windowW = this->width() > 0 ? this->width() : 1600;
+    if (margin + requiredRowWidth > windowW) {
+        margin = qMax(0, windowW - requiredRowWidth);
+    }
+    margin = qMin(margin, qMax(0, windowW / 2));
+
+    layout->setContentsMargins(margin, 0, 0, 0);
     layout->invalidate();
     layout->activate();
 }
@@ -11036,14 +11436,37 @@ void Neuro_programm::resizeEvent(QResizeEvent *event)
 {
     QMainWindow::resizeEvent(event); // Даем окну измениться
 
-    // if (panelOther && panelOther->isVisible()) {
-    //     int rightPanelWidth = ui->rightDebugPanel ? ui->rightDebugPanel->width() : 0;
-    //     int leftBarWidth = this->leftSideBarContainer ? this->leftSideBarContainer->width() : 68;
-    //     int allowedWidth = this->width() - rightPanelWidth - leftBarWidth;
+    // Защита от «выезда» правого края за монитор.
+    // При смене раскладки (вход/выход из сплит-режима) сумма минимальных ширин
+    // дочерних виджетов может превысить доступную область экрана — тогда Qt
+    // растягивает окно шире монитора. Подрезаем геометрию обратно в пределах экрана.
+    if (m_clampingGeometry) return; // защита от рекурсии через setGeometry()
 
-    //     panelOther->setFixedWidth(allowedWidth);
-    //     panelOther->move(leftBarWidth, panelOther->y());
-    // }
+    if (QScreen *screen = (this->windowHandle() ? this->windowHandle()->screen()
+                                                : QGuiApplication::primaryScreen())) {
+        const QRect avail = screen->availableGeometry();
+        QRect frame = this->frameGeometry();
+        bool needsFix = false;
+
+        if (frame.width() > avail.width()) {
+            frame.setWidth(avail.width());
+            needsFix = true;
+        }
+        if (frame.right() > avail.right()) {
+            frame.moveRight(avail.right());
+            needsFix = true;
+        }
+        if (frame.left() < avail.left()) {
+            frame.moveLeft(avail.left());
+            needsFix = true;
+        }
+
+        if (needsFix && !this->isMaximized() && !this->isFullScreen()) {
+            m_clampingGeometry = true;
+            this->setGeometry(frame);
+            m_clampingGeometry = false;
+        }
+    }
 }
 
 void Neuro_programm::triggerEditAction()
@@ -11271,6 +11694,10 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
 
         // --- ОТСЛЕЖИВАНИЕ ИЗМЕНЕНИЙ И КУРСОРА ---
         connect(editor, &CodeEditor::textChanged, this, &Neuro_programm::onCurrentFileTextChanged);
+        // Навигатор по функциям пересобирается с дебаунсом — чтобы новая def/class появилась в списке
+        connect(editor, &CodeEditor::textChanged, this, [this]() {
+            if (this->m_symbolsDebounce) this->m_symbolsDebounce->start();
+        });
         connect(editor, &CodeEditor::cursorPositionChanged, this, &Neuro_programm::updateCursorPositionIndicator);
         this->updateFunctionNavigator(editor);
 
@@ -11289,6 +11716,14 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
         }
 
         this->attachOverviewScrollBar(editor);
+
+        // Новая вкладка в однопанельном режиме сразу получает миникарту согласно
+        // текущему состоянию кнопки (без принудительного включения).
+        if (!(this->btnSplitScreen && this->btnSplitScreen->isChecked())) {
+            editor->setMinimapEnabled(this->btnMinimapToggle ? this->btnMinimapToggle->isChecked() : true);
+        } else {
+            editor->setMinimapEnabled(false);
+        }
     }
 
     // ШАГ 4: Добавляем готовую страницу в стек окон интерфейса
@@ -11390,12 +11825,17 @@ void Neuro_programm::setFileModifiedState(CodeEditor* editor, bool modified)
     // 1. Синхронизируем внутренний флаг документа Qt
     editor->document()->setModified(modified);
 
-    // 2. Если этот редактор сейчас активен на экране — обновляем флаг окна ОС и заголовок
-    if (ui->centralStackedWidget->currentWidget() &&
-            ui->centralStackedWidget->currentWidget()->findChild<CodeEditor*>() == editor)
+    // 2. Если это документ активной панели — обновляем флаг окна ОС и заголовок
+    if (getActivePaneFilePath() == absoluteFilePath)
     {
         this->setWindowModified(modified);
         updateTabName();
+    }
+
+    // 3. Звёздочку в комбобоксе и в «Открытые документы» ведёт единый менеджер
+    if (this->docMgr) {
+        this->docMgr->handleDocumentModificationChanged(absoluteFilePath, modified);
+        return;
     }
 
     QFileInfo info(absoluteFilePath);
@@ -13392,6 +13832,122 @@ CodeEditor* Neuro_programm::getCurrentEditor() {
     return editor;
 }
 
+bool Neuro_programm::isRightPaneActive() const
+{
+    return this->btnSplitScreen && this->btnSplitScreen->isChecked()
+           && this->rightEditor && this->m_activeEditor == this->rightEditor;
+}
+
+CodeEditor *Neuro_programm::getActivePaneEditor() const
+{
+    if (isRightPaneActive()) {
+        return this->rightEditor.data();
+    }
+    if (!this->m_activeEditor.isNull()) {
+        return this->m_activeEditor.data();
+    }
+    return const_cast<Neuro_programm*>(this)->getCurrentEditor();
+}
+
+QString Neuro_programm::getActivePaneFilePath() const
+{
+    if (isRightPaneActive()) {
+        if (!this->m_rightEditorPath.isEmpty()) {
+            // Правая панель владеет файлом, пока его страница жива в стеке.
+            // Если страница уже закрыта — документа больше нет, и путь нельзя
+            // возвращать: иначе он «воскресает» в «Открытые документы».
+            for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
+                QWidget *page = ui->centralStackedWidget->widget(i);
+                if (page && page->objectName() == this->m_rightEditorPath) {
+                    return this->m_rightEditorPath;
+                }
+            }
+            return QString();
+        }
+        if (this->rightEditor) {
+            const QString path = this->rightEditor->currentFilePath.trimmed();
+            if (!path.isEmpty()) return path;
+            const QString objName = this->rightEditor->objectName().trimmed();
+            if (objName != QStringLiteral("m_rightCodeEditor")) return objName;
+            return QString();
+        }
+    }
+
+    if (ui && ui->centralStackedWidget) {
+        if (QWidget *currentPage = ui->centralStackedWidget->currentWidget()) {
+            const QString pagePath = currentPage->objectName().trimmed();
+            // Экран-заглушка шорткатов — это отсутствие документа, а не путь к файлу
+            if (pagePath == QStringLiteral("JETBRAINS_PLACEHOLDER")) return QString();
+            return pagePath;
+        }
+    }
+    return QString();
+}
+
+void Neuro_programm::syncActivePaneTitle()
+{
+    if (!this->docMgr) return;
+
+    const QString activePath = getActivePaneFilePath();
+
+    // Служебные страницы не являются документами и не должны попадать в «Открытые документы»
+    const bool isServicePage = activePath.isEmpty()
+                               || activePath == QStringLiteral("MAIN_SCREEN")
+                               || activePath == QStringLiteral("AI_CHAT_SCREEN")
+                               || activePath == QStringLiteral("JETBRAINS_PLACEHOLDER")
+                               || activePath == QStringLiteral("<нет документа>");
+
+    // Файл, открытый только в правой панели, должен присутствовать в «Открытые документы»
+    if (!isServicePage) {
+        this->docMgr->ensureFileListed(activePath);
+    }
+
+    // Один маршрут: подсветка строки списка + заголовок окна и titleLabel
+    this->docMgr->setActiveDocument(activePath);
+
+    // Маркер [*] в системной шапке отражает состояние именно активного документа
+    const bool modified = !isServicePage && this->docMgr->isDocumentModified(activePath);
+    this->setWindowModified(modified);
+
+    // Навигаторы по функциям следуют за панелями (левая / правая половина сплита)
+    this->refreshFunctionNavigators();
+}
+
+void Neuro_programm::bindRightEditorToPath(const QString &absoluteFilePath)
+{
+    this->m_rightEditorPath = absoluteFilePath.trimmed();
+
+    if (!this->rightEditor) return;
+
+    // 1. Жёсткая привязка пути: LSP, диагностика и сохранение читают именно эти поля
+    this->rightEditor->currentFilePath = this->m_rightEditorPath;
+    if (!this->m_rightEditorPath.isEmpty()) {
+        this->rightEditor->setObjectName(this->m_rightEditorPath);
+    }
+
+    // 2. Переподписываем сигнал модификации строго на текущий путь (без накопления коннектов)
+    if (this->rightEditor->document()) {
+        disconnect(this->rightEditor->document(), &QTextDocument::modificationChanged, this, nullptr);
+        if (!this->m_rightEditorPath.isEmpty()) {
+            const QString boundPath = this->m_rightEditorPath;
+            connect(this->rightEditor->document(), &QTextDocument::modificationChanged, this,
+                    [this, boundPath](bool modified) {
+                if (!this->docMgr) return;
+                // Звёздочка учитывается только для файла, которым сейчас владеет правая панель
+                if (this->m_rightEditorPath != boundPath) return;
+
+                this->docMgr->handleDocumentModificationChanged(boundPath, modified);
+
+                // [*] в системной шапке — только если активна именно правая панель
+                if (isRightPaneActive()) {
+                    this->setWindowModified(modified);
+                    this->syncActivePaneTitle();
+                }
+            });
+        }
+    }
+}
+
 void Neuro_programm::highlightCurrentMatch(QTextCursor matchCursor) {
     CodeEditor* editor = getCurrentEditor();
     if (!editor) return;
@@ -13741,37 +14297,191 @@ void Neuro_programm::updateJediStatusTextFromLsp(int errorCount)
     statusLogLabel->update();
 }
 
-void Neuro_programm::updateFunctionNavigator(CodeEditor *editor)
+QList<Neuro_programm::PythonSymbol> Neuro_programm::collectPythonSymbols(const QString &text) const
 {
-    if (!editor || !ui->comboDevice) return;
+    QList<PythonSymbol> symbols;
 
-    // Временно блокируем сигналы, чтобы комбобокс не генерировал события при очистке
-    ui->comboDevice->blockSignals(true);
-    ui->comboDevice->clear();
-    ui->comboDevice->addItem("🔍 Навигация по функциям...");
+    // Декорированные определения (@property, @staticmethod и т.п.) тоже должны попадать в список
+    static const QRegularExpression pyRegex(
+        QStringLiteral("^(?<indent>[ \\t]*)(?<kind>async\\s+def|def|class)\\s+(?<name>[A-Za-z_]\\w*)"));
 
-    QString text = editor->toPlainText();
-    // Разбиваем текст на строки
-    QStringList lines = text.split('\n');
-
-    // Регулярное выражение для поиска классов и функций Python
-    static const QRegularExpression pyRegex("^[ ]*(def|class)[ ]+([a-zA-Z0-9_]+)");
+    const QStringList lines = text.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
 
     for (int i = 0; i < lines.size(); ++i) {
-        QRegularExpressionMatch match = pyRegex.match(lines[i]);
-        if (match.hasMatch()) {
-            QString type = match.captured(1); // "def" или "class"
-            QString name = match.captured(2); // Имя функции/класса
+        const QRegularExpressionMatch match = pyRegex.match(lines[i]);
+        if (!match.hasMatch()) continue;
 
-            // Формируем красивое имя для отображения
-            QString displayName = (type == "class") ? "🔶 class " + name : "🔷 " + name + "()";
+        PythonSymbol sym;
+        sym.line = i;
 
-            // Добавляем в комбобокс, а в скрытую роль Qt::UserRole сохраняем реальный номер строки (i)
-            ui->comboDevice->addItem(displayName, i);
+        // Отступ считаем в пробелах: табуляция = 4 позиции
+        int indent = 0;
+        const QString rawIndent = match.captured(QStringLiteral("indent"));
+        for (const QChar ch : rawIndent) {
+            indent += (ch == QLatin1Char('\t')) ? 4 : 1;
+        }
+        sym.indent = indent;
+
+        sym.name = match.captured(QStringLiteral("name"));
+
+        const QString kind = match.captured(QStringLiteral("kind"));
+        sym.isClass = kind.endsWith(QStringLiteral("class"));
+        sym.isAsync = kind.startsWith(QStringLiteral("async"));
+
+        symbols.append(sym);
+    }
+
+    // Формируем подписи с визуальной иерархией (минимальный отступ = корень)
+    int minIndent = -1;
+    for (const PythonSymbol &sym : std::as_const(symbols)) {
+        if (minIndent < 0 || sym.indent < minIndent) minIndent = sym.indent;
+    }
+    if (minIndent < 0) minIndent = 0;
+
+    for (PythonSymbol &sym : symbols) {
+        // Каждые 4 пробела вложенности — один маркер «·»
+        const int depth = (sym.indent - minIndent) / 4;
+        const QString nestPrefix = QString(depth > 0 ? QStringLiteral("·") : QString()).repeated(qMax(0, depth));
+
+        QString label;
+        if (sym.isClass) {
+            label = QStringLiteral("🔶 class %1").arg(sym.name);
+        } else if (sym.isAsync) {
+            label = QStringLiteral("⚡ async %1()").arg(sym.name);
+        } else {
+            label = QStringLiteral("🔷 %1()").arg(sym.name);
+        }
+
+        sym.label = nestPrefix + label;
+    }
+
+    return symbols;
+}
+
+CodeEditor *Neuro_programm::getLeftPaneEditor() const
+{
+    if (!ui || !ui->centralStackedWidget) return nullptr;
+    QWidget *currentPage = ui->centralStackedWidget->currentWidget();
+    if (!currentPage) return nullptr;
+    return currentPage->findChild<CodeEditor*>();
+}
+
+void Neuro_programm::populateFunctionCombo(QComboBox *combo, CodeEditor *editor)
+{
+    if (!combo) return;
+
+    combo->blockSignals(true);
+    combo->clear();
+
+    // Состояние «нет символов»: одна строка-заглушка и заблокированный список
+    auto setPlaceholder = [combo](const QString &text) {
+        combo->clear();
+        combo->addItem(text, -1);
+        combo->setCurrentIndex(0);
+        combo->setEnabled(false);
+        combo->blockSignals(false);
+    };
+
+    if (!editor) {
+        setPlaceholder(QStringLiteral("— нет функций —"));
+        return;
+    }
+
+    const QList<PythonSymbol> symbols = collectPythonSymbols(editor->toPlainText());
+
+    if (symbols.isEmpty()) {
+        setPlaceholder(QStringLiteral("— нет функций —"));
+        return;
+    }
+
+    combo->addItem(QStringLiteral("🔍 Навигация по функциям..."), -1);
+
+    for (const PythonSymbol &sym : symbols) {
+        // UserRole — номер строки, UserRole+1 — отступ (для возможной группировки)
+        combo->addItem(sym.label, sym.line);
+        const int row = combo->count() - 1;
+        combo->setItemData(row, sym.indent, Qt::UserRole + 1);
+    }
+
+    combo->setEnabled(true);
+    combo->blockSignals(false);
+    combo->setCurrentIndex(0); // Сбрасываем выбор на заголовок, чтобы не прыгать по файлу сразу
+}
+
+void Neuro_programm::navigateToSymbol(QComboBox *combo, CodeEditor *editor)
+{
+    if (!combo || !editor) return;
+
+    const int index = combo->currentIndex();
+    if (index <= 0) return; // Заголовок или пусто
+
+    const QVariant lineData = combo->itemData(index);
+    if (!lineData.isValid()) return;
+
+    const int targetLine = lineData.toInt();
+    if (targetLine < 0) return;
+
+    QTextCursor cursor = editor->textCursor();
+    const QTextBlock block = editor->document()->findBlockByLineNumber(targetLine);
+    if (!block.isValid()) return;
+
+    cursor.setPosition(block.position());
+    editor->setTextCursor(cursor);
+    editor->centerCursor();
+    editor->setFocus();
+
+    // Возвращаем комбобокс в исходное состояние, чтобы повторный выбор того же пункта работал
+    combo->blockSignals(true);
+    combo->setCurrentIndex(0);
+    combo->blockSignals(false);
+
+    qDebug() << ">>> [НАВИГАТОР] Переход на строку:" << (targetLine + 1);
+}
+
+void Neuro_programm::refreshFunctionNavigators()
+{
+    if (!ui) return;
+
+    // 1. Левая панель — всегда свой файл
+    CodeEditor *leftEditor = getLeftPaneEditor();
+    populateFunctionCombo(ui->comboDevice, leftEditor);
+
+    // Видимость навигатора определяется наличием реального документа:
+    // какой-то код раньше вызывал hide(), после чего комбобокс мог остаться невидимым.
+    if (ui->comboDevice) {
+        const bool hasLeftDocument = leftEditor && leftEditor->isVisible();
+        if (hasLeftDocument) {
+            ui->comboDevice->show();
+        } else {
+            ui->comboDevice->hide();
         }
     }
 
-    ui->comboDevice->blockSignals(false);
+    // 2. Правая половина сплита — только когда сплит реально открыт
+    const bool splitActive = this->btnSplitScreen && this->btnSplitScreen->isChecked() && !this->rightEditor.isNull();
+    if (splitActive) {
+        populateFunctionCombo(this->m_rightFuncComboBox, this->rightEditor.data());
+    } else if (this->m_rightFuncComboBox) {
+        this->m_rightFuncComboBox->blockSignals(true);
+        this->m_rightFuncComboBox->clear();
+        this->m_rightFuncComboBox->addItem(QStringLiteral("— нет функций —"), -1);
+        this->m_rightFuncComboBox->setCurrentIndex(0);
+        this->m_rightFuncComboBox->setEnabled(false);
+        this->m_rightFuncComboBox->blockSignals(false);
+    }
+}
+
+void Neuro_programm::updateFunctionNavigator(CodeEditor *editor)
+{
+    // Совместимая обёртка: наполняет левый навигатор символами переданного редактора
+    if (!ui || !ui->comboDevice) return;
+
+    if (!editor) {
+        refreshFunctionNavigators();
+        return;
+    }
+
+    populateFunctionCombo(ui->comboDevice, editor);
 }
 
 void Neuro_programm::updateBottomPanelGeometry()
@@ -16728,6 +17438,43 @@ void Neuro_programm::showPreferences()
     dialog.exec();
 }
 
+void Neuro_programm::requestAiModelOperation(const QString &modelName)
+{
+    if (!m_aiManager) return;
+
+    // Повторный выбор уже загруженной модели — ничего не делаем.
+    if (m_activeAiModel == modelName) {
+        qInfo().noquote() << QStringLiteral("[AI] Модель %1 уже загружена, операция не требуется").arg(modelName);
+        return;
+    }
+
+    qInfo().noquote() << QStringLiteral("[AI] Пользователь выбрал модель %1 для загрузки").arg(modelName);
+
+    // Одновременно может быть загружена только одна модель:
+    // если что-то уже загружено — сначала выгружаем её.
+    if (!m_activeAiModel.isEmpty()) {
+        qInfo().noquote() << QStringLiteral("[AI] Сначала выгружаем текущую модель %1").arg(m_activeAiModel);
+        m_aiManager->unloadModel(m_activeAiModel);
+    }
+
+    m_aiManager->loadModel(modelName);
+}
+
+void Neuro_programm::refreshAiModelMenu()
+{
+    if (actAiChat) {
+        actAiChat->setText((m_activeAiModel == QStringLiteral("qwen-chat-7b")
+                            ? QStringLiteral("\u25CF ") : QStringLiteral("\u25CB ")) + QStringLiteral("qwen-chat-7b"));
+    }
+    if (actAiCode) {
+        actAiCode->setText((m_activeAiModel == QStringLiteral("qwen-code-3b")
+                            ? QStringLiteral("\u25CF ") : QStringLiteral("\u25CB ")) + QStringLiteral("qwen-code-3b"));
+    }
+    if (actAiUnload) {
+        actAiUnload->setEnabled(!m_activeAiModel.isEmpty());
+    }
+}
+
 void Neuro_programm::onEraseFlash()
 {
     // Запускаем индикацию начала процесса в графической панели
@@ -17073,6 +17820,22 @@ void Neuro_programm::onPromptSubmitted(const QString &promptText)
     // Защита от дребезга и повторных пакетов (Аппаратная защелка)
     if (this->isAiProcessing) {
         qWarning() << "⚠️ [GUARD] Заблокирован дублирующий вызов onPromptSubmitted.";
+        return;
+    }
+
+    // Модель генерации кода должна быть загружена в память вручную.
+    // Не допускаем скрытой загрузки через запрос к Ollama.
+    const QString codeModel = QStringLiteral("qwen-code-3b");
+    if (!m_aiManager || !m_aiManager->isModelLoaded(codeModel)) {
+        qWarning().noquote() << QStringLiteral("[AI] Генерация: модель %1 не загружена — запрос отменён").arg(codeModel);
+        sendSystemNotification(QStringLiteral("PyTorch Studio: ИИ"),
+            QStringLiteral("Модель %1 не загружена в память. Загрузите её из меню кнопки ИИ-моделей.")
+                .arg(codeModel));
+        if (this->m_activePromptWidget != nullptr) {
+            this->m_activePromptWidget->setStatusText(
+                QStringLiteral("Модель %1 не загружена в память").arg(codeModel));
+        }
+        this->isAiProcessing = false;
         return;
     }
 
@@ -17578,22 +18341,31 @@ void Neuro_programm::syncDocumentManagerUi()
 {
     if (!ui->openFilesListWidget || !ui->fileComboBox || !ui->btnCloseFile) return;
 
-    int totalOpenObjects = ui->openFilesListWidget->count();
+    // Служебные строки (Панель управления / AI-ассистент) открытыми документами НЕ считаются
+    const bool hasRealDocuments = this->docMgr ? this->docMgr->hasRealDocuments()
+                                               : (ui->openFilesListWidget->count() > 0);
 
-    if (totalOpenObjects > 0) {
+    if (hasRealDocuments) {
         ui->btnCloseFile->setEnabled(true);
         ui->fileComboBox->setEnabled(true);
     } else {
         // Как только объектов становится 0 — кнопка ПРИНУДИТЕЛЬНО ГАСНЕТ
         ui->btnCloseFile->setEnabled(false);
 
-        // Приводим комбобокс в дефолтное состояние
+        // Нет открытых документов: комбобокс и список должны быть ПУСТЫМИ.
+        // Служебный пункт «<нет документа>» здесь не добавляем — иначе после закрытия
+        // последнего файла в шапке и в «Открытых документах» оставался мусор
+        // (в т.ч. имя плейсхолдера jetbrains_placeholder).
         ui->fileComboBox->blockSignals(true);
         ui->fileComboBox->clear();
-        ui->fileComboBox->addItem(QStringLiteral("<нет документа>"), -1);
-        ui->fileComboBox->setCurrentIndex(0);
+        ui->fileComboBox->setCurrentIndex(-1);
         ui->fileComboBox->setEnabled(true);
         ui->fileComboBox->blockSignals(false);
+
+        // Список «Открытые документы» тоже зачищаем полностью
+        ui->openFilesListWidget->blockSignals(true);
+        ui->openFilesListWidget->clear();
+        ui->openFilesListWidget->blockSignals(false);
 
         // Прячем индикатор курсора строки/колонки
         if (ui->cursorPosLabel) {
@@ -17674,27 +18446,24 @@ void Neuro_programm::onCloseFileButtonClicked()
     QString targetFileName = targetItem->text().trimmed();
     int targetPageIdx = targetItem->data(Qt::UserRole).toInt();
 
-    // 2. УДАЛЯЕМ ИЗ СПИСКА ПО ИНДЕКСУ СТРОКИ
-    delete ui->openFilesListWidget->takeItem(currentRow);
-
-    // 3. УДАЛЯЕМ ИЗ КОМБОБОКСА ПО ИМЕНИ ТЕКСТА
-    ui->fileComboBox->blockSignals(true);
-    int comboIdx = ui->fileComboBox->findText(targetFileName);
-    if (comboIdx != -1) {
-        ui->fileComboBox->removeItem(comboIdx);
-    } else {
-        // Запасной вариант: ищем по pageIdx в данных
-        for (int i = 0; i < ui->fileComboBox->count(); ++i) {
-            if (ui->fileComboBox->itemData(i).toInt() == targetPageIdx) {
-                ui->fileComboBox->removeItem(i);
-                break;
-            }
-        }
+    // В тексте строки может висеть маркер модификации " *" — для поиска по имени он мешает
+    QString targetDisplayName = targetFileName;
+    if (targetDisplayName.endsWith(QLatin1Char('*'))) {
+        targetDisplayName.chop(1);
+        targetDisplayName = targetDisplayName.trimmed();
     }
-    ui->fileComboBox->blockSignals(false);
 
-    // 4. УДАЛЯЕМ ВИДЖЕТ ИЗ CENTRALSTACKEDWIDGET
-    // Ищем виджет либо по индексу, либо по совпадению objectName
+    // Полный путь документа хранится в Qt::UserRole у элементов списка DocumentManager.
+    // Qt::UserRole + 1 занят другими данными (индексы строк и т.п.), поэтому не используем его.
+    QString targetPath = targetItem->data(Qt::UserRole).toString().trimmed();
+
+    // У служебных элементов Qt::UserRole — это индекс страницы (число), а не путь
+    if (!QFileInfo(targetPath).isAbsolute()) {
+        targetPath.clear();
+    }
+
+    // 2. СНАЧАЛА НАХОДИМ СТРАНИЦУ ДОКУМЕНТА (до любых изменений UI).
+    //    Так мы точно знаем, что именно закрываем, и можем спросить о сохранении.
     QWidget *widgetToRemove = nullptr;
     if (targetPageIdx >= 0 && targetPageIdx < ui->centralStackedWidget->count()) {
         QWidget *candidate = ui->centralStackedWidget->widget(targetPageIdx);
@@ -17705,17 +18474,97 @@ void Neuro_programm::onCloseFileButtonClicked()
         }
     }
 
-    // Если по индексу не нашли (индекс мог сместиться), ищем по имени файла в objectName
+    // Если по индексу не нашли (индекс мог сместиться), ищем по пути/имени в objectName
     if (!widgetToRemove) {
         for (int i = ui->centralStackedWidget->count() - 1; i >= 0; --i) {
             if (i == 0 || i == 1) continue;
             QWidget *w = ui->centralStackedWidget->widget(i);
-            if (w && (w->objectName().endsWith(targetFileName) || w->objectName() == targetFileName)) {
+            if (!w) continue;
+            const QString pagePath = w->objectName();
+            if (pagePath == QStringLiteral("JETBRAINS_PLACEHOLDER")) continue;
+            if ((!targetPath.isEmpty() && pagePath == targetPath)
+                    || pagePath == targetDisplayName
+                    || pagePath.endsWith(QLatin1Char('/') + targetDisplayName)) {
                 widgetToRemove = w;
                 break;
             }
         }
     }
+
+    // 3. ПРЕДУПРЕЖДЕНИЕ О НЕСОХРАНЁННЫХ ИЗМЕНЕНИЯХ (переехало из удалённого дублирующего
+    //    обработчика, чтобы закрытие через крестик не теряло правки).
+    if (widgetToRemove) {
+        if (CodeEditor *ed = widgetToRemove->findChild<CodeEditor*>()) {
+            const QString pagePath = widgetToRemove->objectName();
+            const bool starred = this->docMgr && this->docMgr->isDocumentModified(pagePath);
+            if (ed->document() && ed->document()->isModified() && starred) {
+                const QFileInfo fi(pagePath);
+                const QMessageBox::StandardButton reply = QMessageBox::question(
+                    this,
+                    QStringLiteral("Несохраненные изменения"),
+                    QStringLiteral("Файл '%1' был изменен.\nСохранить изменения перед закрытием?")
+                        .arg(fi.fileName()),
+                    QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
+
+                if (reply == QMessageBox::Cancel) {
+                    return; // Пользователь отменил закрытие — UI не трогаем
+                }
+                if (reply == QMessageBox::Yes) {
+                    // Сохраняем ИМЕННО закрываемый документ (а не активную панель):
+                    // пишем его текст на диск и гасим маркеры модификации по пути.
+                    const QString savePath = pagePath;
+                    QFile outFile(savePath);
+                    if (outFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                        QTextStream out(&outFile);
+                        out.setEncoding(QStringConverter::Utf8);
+                        out << ed->toPlainText();
+                        outFile.close();
+
+                        ed->setChangesAsSaved();
+                        if (ed->document()) ed->document()->setModified(false);
+                        this->setFileModifiedState(ed, false);
+                        if (this->docMgr) this->docMgr->clearModifiedState(savePath);
+                        this->validatePythonSyntax(savePath);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. СТРАНИЦА НЕ НАЙДЕНА — ничего не удаляем, иначе UI (список/комбобокс)
+    //    разъедется со стеком и следующий клик закроет уже другой документ.
+    if (!widgetToRemove) {
+        qWarning() << ">>> [ЗАКРЫТИЕ] Страница документа не найдена для:" << targetPath;
+        this->syncDocumentManagerUi();
+        this->syncActivePaneTitle();
+        return;
+    }
+
+    // 5. УДАЛЯЕМ ИЗ СПИСКА ПО ИНДЕКСУ СТРОКИ
+    delete ui->openFilesListWidget->takeItem(currentRow);
+
+    // 6. УДАЛЯЕМ ИЗ КОМБОБОКСА: сначала строго по пути (путь — уникальный ключ),
+    //    и только затем по тексту/индексу страницы как запасной вариант.
+    ui->fileComboBox->blockSignals(true);
+    int comboIdx = -1;
+    if (!targetPath.isEmpty()) {
+        comboIdx = ui->fileComboBox->findData(targetPath);
+    }
+    if (comboIdx == -1) {
+        comboIdx = ui->fileComboBox->findText(targetDisplayName);
+    }
+    if (comboIdx == -1) {
+        for (int i = 0; i < ui->fileComboBox->count(); ++i) {
+            if (ui->fileComboBox->itemData(i).toInt() == targetPageIdx) {
+                comboIdx = i;
+                break;
+            }
+        }
+    }
+    if (comboIdx != -1) {
+        ui->fileComboBox->removeItem(comboIdx);
+    }
+    ui->fileComboBox->blockSignals(false);
 
     if (widgetToRemove) {
         // ЗАЩИТА: спасаем панель поиска, если она прикреплена к закрываемой вкладке
@@ -17733,8 +18582,54 @@ void Neuro_programm::onCloseFileButtonClicked()
         if (widgetToRemove == this->m_pipPage) {
             this->m_pipPage = nullptr;
         }
+
+        // Если закрывается файл, которым владела правая панель — освобождаем её привязку
+        const QString closedPath = widgetToRemove->objectName();
+        if (!this->m_rightEditorPath.isEmpty() && this->m_rightEditorPath == closedPath) {
+            this->m_rightEditorPath.clear();
+            if (this->rightEditor && this->rightEditor->document()) {
+                disconnect(this->rightEditor->document(), &QTextDocument::modificationChanged, this, nullptr);
+            }
+            if (this->rightEditor) {
+                this->rightEditor->blockSignals(true);
+                this->rightEditor->setPlainText(QString());
+                this->rightEditor->blockSignals(false);
+                if (this->rightEditor->document()) {
+                    this->rightEditor->document()->setModified(false);
+                }
+                this->rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor"));
+                this->rightEditor->currentFilePath.clear();
+            }
+        }
+
         ui->centralStackedWidget->removeWidget(widgetToRemove);
         widgetToRemove->deleteLater();
+
+        // Освобождаем запись в едином реестре документов: без этого закрытый файл
+        // оставался в m_openedFiles и снова попадал в комбобокс/список через
+        // setActiveDocument()/ensureFileListed() — вплоть до имени плейсхолдера.
+        //
+        // ВАЖНО: снимаем запись только если страниц с этим путём больше не осталось.
+        // Иначе (например, при «сдвоенном» пути после старых багов сплита)
+        // закрытие одной страницы уносило бы из UI и второй живой документ.
+        if (this->docMgr) {
+            const QString closedDocPath = !targetPath.isEmpty() ? targetPath : closedPath;
+
+            bool pathStillOpen = false;
+            if (!closedDocPath.isEmpty()) {
+                for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
+                    QWidget *page = ui->centralStackedWidget->widget(i);
+                    if (page && page->objectName() == closedDocPath) {
+                        pathStillOpen = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!closedDocPath.isEmpty() && !pathStillOpen) {
+                this->docMgr->handleFileClosed(closedDocPath);
+            }
+        }
     }
 
     // 5. ПРОВЕРЯЕМ ОСТАВШИЕСЯ ФАЙЛЫ
@@ -17750,15 +18645,16 @@ void Neuro_programm::onCloseFileButtonClicked()
     // 6. СИНХРОНИЗАЦИЯ: если файлов 0, метод сам погасит кнопку, сбросит комбобокс и включит плейсхолдер
     this->syncDocumentManagerUi();
     this->relocateSearchPanelToActiveEditor(false);
+    this->syncActivePaneTitle();
 }
 
 void Neuro_programm::resetFileControlsToDefault()
 {
     if (ui->fileComboBox) {
         ui->fileComboBox->blockSignals(true);
+        // Нет открытых документов → комбобокс пуст (никаких заглушек)
         ui->fileComboBox->clear();
-        ui->fileComboBox->addItem(QStringLiteral("<нет документа>"), -1);
-        ui->fileComboBox->setCurrentIndex(0);
+        ui->fileComboBox->setCurrentIndex(-1);
 
         // 1. ОСТАВЛЯЕМ АКТИВНЫМ: теперь по нему можно кликать и открывать список
         ui->fileComboBox->setEnabled(true);
@@ -17766,11 +18662,13 @@ void Neuro_programm::resetFileControlsToDefault()
         // 1. Запрещаем комбобоксу вообще подстраиваться под длину текста элементов
         ui->fileComboBox->setSizeAdjustPolicy(QComboBox::AdjustToContentsOnFirstShow);
 
-        // 2. Жестко фиксируем точную ширину (например, 220 пикселей)
-        ui->fileComboBox->setFixedWidth(220);
+        // 2. Ширина в разумных пределах, но БЕЗ fixed: жёсткая ширина не даёт строке
+        //    сжиматься и вносит вклад в «выезд» правого края окна за экран.
+        ui->fileComboBox->setMinimumWidth(180);
+        ui->fileComboBox->setMaximumWidth(280);
 
-        // 3. Задаем фиксированную политику компоновки
-        ui->fileComboBox->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        // 3. Политика Preferred — комбобокс может сжиматься в узком окне
+        ui->fileComboBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 
         // 4. (Опционально) Фиксируем ширину выпадающего списка, чтобы он тоже не плясал:
         if (ui->fileComboBox->view()) {
@@ -17795,6 +18693,12 @@ void Neuro_programm::resetFileControlsToDefault()
     // 4. Скрытие индикатора курсора строк/колонок
     if (ui->cursorPosLabel) {
         ui->cursorPosLabel->hide();
+    }
+
+    // 5. Реестр документов тоже должен быть пуст, иначе следующая синхронизация
+    //    заголовка вернёт закрытые имена (вплоть до плейсхолдера) в шапку и список.
+    if (this->docMgr) {
+        this->docMgr->purgeServiceEntries();
     }
 }
 
@@ -17884,6 +18788,19 @@ void Neuro_programm::aiCodeGenerationRequested(int insertPos, const QString &pro
     AiPromptWidget *aiWidget = qobject_cast<AiPromptWidget*>(promptWidget);
     if (!aiWidget && promptWidget) {
         aiWidget = reinterpret_cast<AiPromptWidget*>(promptWidget);
+    }
+
+    // Модель должна быть загружена в память вручную — не допускаем скрытой загрузки.
+    const QString chatModel = QStringLiteral("qwen-chat-7b");
+    if (!m_aiManager || !m_aiManager->isModelLoaded(chatModel)) {
+        qWarning().noquote() << QStringLiteral("[AI] Генерация кода: модель %1 не загружена — запрос отменён").arg(chatModel);
+        if (aiWidget) {
+            aiWidget->setStatusText(QStringLiteral("Модель %1 не загружена в память").arg(chatModel));
+        }
+        sendSystemNotification(QStringLiteral("PyTorch Studio: ИИ"),
+            QStringLiteral("Модель %1 не загружена в память. Загрузите её из меню кнопки ИИ-моделей.")
+                .arg(chatModel));
+        return;
     }
 
     // 1. Формируем тело запроса к Ollama со стримингом
@@ -18286,35 +19203,20 @@ void Neuro_programm::startDebugSessionLogic(bool checked)
         // -----------------------------------------------------------------
         // 4. МИНИКАРТА И ВЕРТИКАЛЬНЫЙ СКРОЛЛБАР В РЕДАКТОРЕ
         // -----------------------------------------------------------------
-        // Скрываем миникарту (MinimapArea) с линзой:
-        const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
-        for (MinimapArea *mm : minimaps) {
-            if (mm) mm->setVisible(false);
+        // Скрываем миникарту через штатный флаг редактора (без рассинхронизации состояния):
+        const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+        for (CodeEditor *ed : std::as_const(editors)) {
+            if (ed) ed->setMinimapEnabled(false);
         }
 
-        // Включаем нативный вертикальный скроллбар во всех редакторах кода:
-        const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
-        for (CodeEditor *ed : editors) {
+        // Включаем нативный вертикальный скроллбар во всех редакторах кода.
+        // Стиль НЕ навешиваем локально — он единый из editorScrollBarStyleSheet(),
+        // иначе после выхода из отладки полосы выглядели бы иначе.
+        for (CodeEditor *ed : std::as_const(editors)) {
             if (ed) {
-                ed->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                ed->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
                 if (ed->verticalScrollBar()) {
                     ed->verticalScrollBar()->setVisible(true);
-                    ed->verticalScrollBar()->setStyleSheet(
-                                "QScrollBar:vertical {"
-                                "    width: 12px;"
-                                "    background: #f8fafc;"
-                                "    margin: 0px;"
-                                "    border: none;"
-                                "}"
-                                "QScrollBar::handle:vertical {"
-                                "    background: #cbd5e1;"
-                                "    min-height: 24px;"
-                                "    border-radius: 4px;"
-                                "}"
-                                "QScrollBar::handle:vertical:hover {"
-                                "    background: #94a3b8;"
-                                "}"
-                                );
                 }
             }
         }
@@ -18441,17 +19343,23 @@ void Neuro_programm::startDebugSessionLogic(bool checked)
             this->pyDebugger->stopDebugSession();
         }
 
-        // 1. Возвращаем миникарту (MinimapArea) с линзой обратно
-        const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
-        for (MinimapArea *mm : minimaps) {
-            if (mm) mm->setVisible(true);
+        // 1. Возвращаем миникарту через штатный флаг, соблюдая выбор кнопки
+        //    (и не показываем её, если включён сплит-режим).
+        {
+            const bool splitActive = (this->btnSplitScreen && this->btnSplitScreen->isChecked());
+            const bool minimapWanted = !splitActive &&
+                                       (this->btnMinimapToggle ? this->btnMinimapToggle->isChecked() : true);
+            const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+            for (CodeEditor *ed : std::as_const(editors)) {
+                if (ed) ed->setMinimapEnabled(minimapWanted);
+            }
         }
 
-        // 2. Отключаем отдельный скроллбар (если в обычном режиме используется миникарта)
+        // 2. Скроллбары обоих редакторов остаются видимыми и в едином стиле
         const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
-        for (CodeEditor *ed : editors) {
+        for (CodeEditor *ed : std::as_const(editors)) {
             if (ed) {
-                ed->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                ed->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
             }
         }
 
@@ -18567,27 +19475,39 @@ void Neuro_programm::runActiveScriptInTerminal()
 
 void Neuro_programm::updateMinimapsVisibility(bool splitActive)
 {
-    // Находим все MinimapArea в пределах центрального контейнера
-    const auto minimaps = ui->centralStackedWidget->findChildren<MinimapArea*>();
-    for (MinimapArea *mm : minimaps) {
-        if (!mm) continue;
-        // В сплит-режиме скрываем миникарты
-        mm->setVisible(!splitActive);
+    // Единая точка правды для обоих редакторов:
+    //  - однопанельный режим: миникарта есть и стоит слева от вертикального скроллбара;
+    //  - сплит-режим: миникарт нет, но оба скроллбара остаются видимыми.
+    auto setupEditor = [this, splitActive](CodeEditor *ed) {
+        if (!ed) return;
+        // В сплите миникарты нет; в однопанельном режиме — по кнопке (по умолчанию включена).
+        const bool minimapWanted = !splitActive &&
+                                   (this->btnMinimapToggle ? this->btnMinimapToggle->isChecked() : true);
+        ed->setMinimapEnabled(minimapWanted);
+        ed->setLineWrapMode(QPlainTextEdit::NoWrap);
+        ed->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+        ed->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+        ed->updateOverlayPosition();
+        // Маркеры на вертикальном скроллбаре: ошибки, поиск, выделение.
+        this->updateOverviewMarkers(ed);
+        ed->update();
+    };
+
+    // Все редакторы вкладок центрального стека
+    const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
+    for (CodeEditor *ed : std::as_const(editors)) {
+        setupEditor(ed);
     }
 
-    // Если миникарта скрыта, возвращаем текстовым редакторам нативный скроллбар
-    const auto editors = ui->centralStackedWidget->findChildren<CodeEditor*>();
-    for (CodeEditor *ed : editors) {
-        if (!ed) continue;
-        ed->setVerticalScrollBarPolicy(splitActive ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAsNeeded);
-        ed->update();
-        ed->updateOverlayPosition();
+    // Правый редактор сплит-режима (создаётся динамически)
+    if (!this->rightEditor.isNull()) {
+        setupEditor(this->rightEditor);
+    }
 
-        if (splitActive) {
-            ed->setLineWrapMode(QPlainTextEdit::NoWrap);
-            ed->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        }
-
+    // Кнопка миникарты недоступна в сплит-режиме. Состояние (checked) НЕ трогаем:
+    // оно — пользовательский выбор, который должен восстановиться после выхода из сплита.
+    if (this->btnMinimapToggle) {
+        this->btnMinimapToggle->setEnabled(!splitActive);
     }
 }
 

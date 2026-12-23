@@ -152,6 +152,8 @@ protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    // Защита от рекурсии при подрезке геометрии окна в resizeEvent()
+    bool m_clampingGeometry = false;
     void closeEvent(QCloseEvent *event) override;
     void changeEvent(QEvent *event) override;
     bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
@@ -295,6 +297,12 @@ private:
     QLabel *lblDataCounter;
     QLabel *lblSessionIndicator;
     QToolButton *btnSplitScreen;
+    QToolButton *btnMinimapToggle = nullptr;   // Фиксация миникарты в однопанельном режиме
+    QToolButton *btnAiMemoryToggle = nullptr;  // Меню управления моделями Ollama в памяти
+    QString m_activeAiModel;                   // "" = ни одна модель не загружена
+    QAction *actAiChat = nullptr;              // Пункт меню: qwen-chat-7b
+    QAction *actAiCode = nullptr;              // Пункт меню: qwen-code-3b
+    QAction *actAiUnload = nullptr;            // Пункт меню: выгрузить из памяти
     QMetaObject::Connection jupyterLogConnection;
     QMetaObject::Connection jupyterFinishConnection;
     QMetaObject::Connection jupyterReadyConnection;
@@ -407,6 +415,44 @@ private:
     void updateMinimapsVisibility(bool splitActive);
     void updateSplitButtonActivity();
     void updateTabName();
+
+    // --- Активная панель сплит-режима (левая / правая) ---
+    // Путь, которым сейчас владеет правый редактор сплита
+    QString m_rightEditorPath;
+    bool isRightPaneActive() const;
+    // Редактор активной панели (правая половина сплита либо текущая страница стека)
+    CodeEditor *getActivePaneEditor() const;
+    // Путь файла активной панели
+    QString getActivePaneFilePath() const;
+    // Единая точка синхронизации: заголовок окна + выделение в «Открытые документы»
+    void syncActivePaneTitle();
+    // Привязывает правый редактор к указанному пути (подписка на модификацию, *, заголовок)
+    void bindRightEditorToPath(const QString &absoluteFilePath);
+
+    // --- Навигатор по классам/функциям (comboDevice и m_rightFuncComboBox) ---
+public:
+    // Один найденный символ Python (класс/функция) для навигатора
+    struct PythonSymbol {
+        int line = 0;      // номер строки (0-based)
+        int indent = 0;    // отступ в пробелах
+        QString name;      // имя класса/функции
+        QString label;     // подпись для комбобокса
+        bool isClass = false;
+        bool isAsync = false;
+    };
+
+private:
+    QTimer *m_symbolsDebounce = nullptr;
+    // Разбор текста на классы/функции (чистая функция без UI)
+    QList<PythonSymbol> collectPythonSymbols(const QString &text) const;
+    // Наполнение конкретного комбобокса символами конкретного редактора
+    void populateFunctionCombo(QComboBox *combo, CodeEditor *editor);
+    // Переход к строке символа в конкретном редакторе
+    void navigateToSymbol(QComboBox *combo, CodeEditor *editor);
+    // Пересобрать оба навигатора (левая панель + правая половина сплита)
+    void refreshFunctionNavigators();
+    // Редактор левой панели (текущая страница centralStackedWidget)
+    CodeEditor *getLeftPaneEditor() const;
     void setFileModifiedState(CodeEditor *editor, bool modified);
     bool archiveProject(const QString &sourceDir, const QString &outputSavePath);
     void saveProjectParameters(const QString &tmpDir);
@@ -434,6 +480,10 @@ private:
     void createMenus();
     void showPreferences();
     void insertGeneratedCodeIntoEditor(const QString &generatedCode);
+
+    // Управление локальными моделями Ollama в памяти
+    void requestAiModelOperation(const QString &modelName);
+    void refreshAiModelMenu();
     QString generateSessionId(const QString &modelTag, const QString &optimizer, const QString &device, const QString &shortComment);
     void runJediAnalysisForWidget(const QString &filePath, QPlainTextEdit *targetEditor);
     void applyHighlighterErrors(const QString &filePath, const QList<int> &errorLines);

@@ -81,34 +81,6 @@ void linuxConsoleMessageHandler(QtMsgType type, const QMessageLogContext &contex
     }
 }
 
-// Вспомогательная функция отправки запроса прогрева
-void preloadOllamaModel(const QString &modelName)
-{
-    // Используем динамический менеджер, чтобы он жил асинхронно
-    auto *manager = new QNetworkAccessManager();
-
-    QUrl url("http://127.0.0.1:11434/api/generate");
-    QNetworkRequest request(url);
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-
-    QJsonObject json;
-    json["model"] = modelName;
-    json["keep_alive"] = "60m"; // Удерживать модель в ОЗУ не менее часа
-    // Не передаем prompt — Ollama просто прочитает веса в память
-
-    QNetworkReply *reply = manager->post(request, QJsonDocument(json).toJson());
-
-    QObject::connect(reply, &QNetworkReply::finished, [reply, manager, modelName]() {
-        if (reply->error() == QNetworkReply::NoError) {
-            qInfo() << "🚀 [AI Warmup]: Модель" << modelName << "успешно предзагружена в память!";
-        } else {
-            qWarning() << "⚠️ [AI Warmup]: Не удалось предзагрузить модель:" << reply->errorString();
-        }
-        reply->deleteLater();
-        manager->deleteLater();
-    });
-}
-
 // int main(int argc, char *argv[])
 // {
 //     qputenv("QT_QPA_PLATFORMTHEME", "kde");
@@ -376,8 +348,9 @@ int main(int argc, char *argv[])
     // =========================================================================
     // ПОСЛЕДОВАТЕЛЬНЫЙ ВЫВОД СТРОК ЗАГРУЗКИ МОДУЛЕЙ И РЕСУРСОВ
     // =========================================================================
-    updateSplashMessage("Запуск локальной языковой модели Ollama...  \n ");
-    preloadOllamaModel("qwen-chat-7b");
+    // Модели Ollama НЕ предзагружаются при старте. Управление загрузкой/выгрузкой
+    // выполняется вручную из меню кнопки btnAiMemoryToggle (справа от миникарты).
+    updateSplashMessage("Инициализация ИИ-моста...  \n ");
 
     updateSplashMessage("Подготовка окружения и структуры директорий...  \n ");
     QString logDirPath = projectPath + "/Logs";

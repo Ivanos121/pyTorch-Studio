@@ -3,6 +3,7 @@
 #define CODEEDITOR_H
 
 #include "erroroverlaywidget.h"
+#include "diagnosticcardwidget.h"
 
 #include <QPlainTextEdit>
 #include <QWidget>
@@ -50,8 +51,9 @@ struct QuickFixAction {
 class FolderBlockData : public QTextBlockUserData
 {
 public:
-    int indentLevel = 0;     // Уровень отступа строки
-    bool isFoldStart = false; // Начало блока (def/class)
+    int indentLevel = 0;      // Отступ строки в символах (таб = 4)
+    bool isHeader = false;    // Строка похожа на заголовок блока Python (заканчивается ':')
+    bool isFoldStart = false; // Реальное начало блока: isHeader + следующий отступ больше
     bool isFolded = false;    // Свернут ли блок
 
     enum ChangeState { Unchanged, Modified, Saved };
@@ -116,6 +118,17 @@ public:
     int getHorizontalOffset() const { return static_cast<int>(contentOffset().x()); }
     int getVerticalOffset() const { return static_cast<int>(contentOffset().y()); }
     int foldingAreaWidth() { return 16; }
+
+    // Ширина миникарты и её управление видимостью.
+    // В однопанельном режиме миникарта стоит слева от вертикального скроллбара,
+    // в сплит-режиме она полностью прячется и не занимает места.
+    static constexpr int MINIMAP_WIDTH = 70;
+    void setMinimapEnabled(bool enabled);
+    bool isMinimapEnabled() const;
+    int minimapVisibleWidth() const;
+
+    // Единый цвет вертикальных проводов отступов (indent guides)
+    static void setIndentGuideColor(const QColor &color);
     QTextBlock getFirstVisibleBlock() const { return firstVisibleBlock(); }
     int getFirstVisibleBlockTop() const {
         return static_cast<int>(blockBoundingGeometry(firstVisibleBlock()).top());
@@ -124,6 +137,10 @@ public:
 
     int getBlockTop(const QTextBlock &block) const {
         return static_cast<int>(blockBoundingGeometry(block).top());
+    }
+    // Высота блока в пикселях (для липкой строки и панелей поверх текста)
+    int getBlockHeight(const QTextBlock &block) const {
+        return static_cast<int>(blockBoundingRect(block).height());
     }
     void handleMouseMoveFromEditor(const QPoint &pos);
     void handleMouseLeaveFromEditor();
@@ -168,6 +185,12 @@ public slots:
     void resetTextZoom();
     void applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &selections);
 
+    // Переход по клику/стрелкам плашки диагностики
+    void moveCursorToLineAndColumn(int line, int column);
+    // Карточка проблемы с описанием и быстрыми исправлениями (из плашки)
+    void showDiagnosticCard(const DiagnosticIssue &issue);
+    void closeDiagnosticCard();
+
 protected:
     void resizeEvent(QResizeEvent *event) override;
     void keyPressEvent(QKeyEvent *e) override;
@@ -180,6 +203,7 @@ protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
     void mousePressEvent(QMouseEvent *e) override;
     void wheelEvent(QWheelEvent *e) override;
+    void scrollContentsBy(int dx, int dy) override;
 
 private slots:
     void updateLineNumberAreaWidth(int newBlockCount);
@@ -242,10 +266,21 @@ private:
     QWidget *lineNumberArea;
     QWidget *m_foldingAreas;
     MinimapArea *minimapArea;
+    bool m_minimapEnabled = true;          // Пользовательский/режимный флаг видимости миникарты
+    static QColor s_indentGuideColor;      // Единый цвет всех проводов отступов
+    void paintIndentGuides(QPainter *painter, const QRect &clip);
+    int bottomOfLastVisibleBlock(const QTextBlock &from, const QRect &clip);
     QList<QTextCursor> m_virtualCursors;
     void updateVirtualCursorHighlights();
-    void moveCursorToLineAndColumn(int line, int column);
     void setDiagnostics(const std::vector<DiagnosticIssue> &issues);
+
+    // --- Плашка диагностики и карточка проблемы ---
+    QPointer<DiagnosticCardWidget> m_diagnosticCard;
+    QList<QuickFixAction> buildQuickFixesForLine(int line, const QString &message,
+                                                 QStringList *titles = nullptr) const;
+    void applyQuickFix(const QuickFixAction &fix);
+    void applyAllQuickFixes();
+    QPoint diagnosticCardAnchor() const;
 };
 Q_DECLARE_METATYPE(QList<int>)
 

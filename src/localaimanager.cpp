@@ -69,10 +69,11 @@ void LocalAiManager::stopServer() {
     //         m_serverProcess->waitForFinished(300);
     //     }
     // }
-    // m_modelReady = false;
 
-    // Выгружаем модели из VRAM перед закрытием
-    //this->unloadAllModelsFromVram();
+    // Перед закрытием приложения проверяем, что реально лежит в памяти Ollama,
+    // и выгружаем только присутствующие модели. D-Bus-уведомлений здесь нет.
+    this->unloadAllPresentModelsOnShutdown();
+
     m_modelReady = false;
 }
 
@@ -89,8 +90,16 @@ void LocalAiManager::switchMode(const QString &mode)
 }
 
 void LocalAiManager::sendChatCommand(const QString &prompt, const QString &context) {
+    const QString chatModel = QStringLiteral("qwen-chat-7b");
+    // Не допускаем скрытой загрузки модели: она должна быть загружена вручную.
+    if (!this->isModelLoaded(chatModel)) {
+        qWarning().noquote() << QStringLiteral("[AI] sendChatCommand: модель %1 не загружена — запрос отменён").arg(chatModel);
+        emit statusChanged(QStringLiteral("ИИ: модель %1 не загружена в память").arg(chatModel), "red");
+        return;
+    }
+
     QJsonObject json;
-    json["model"] = "qwen-chat-7b"; // Вторая модель для общения/консультаций
+    json["model"] = chatModel; // Вторая модель для общения/консультаций
     json["stream"] = false;
 
     QJsonArray messages;
@@ -136,15 +145,7 @@ void LocalAiManager::notifyTrainingStart() {
     // Посылаем Ollama сигнал keep_alive: 0 для мгновенного освобождения GPU
     const QStringList models = {"qwen-code-3b", "qwen-chat-7b"};
     for (const QString &model : models) {
-        QUrl url("http://127.0.0.1:11434/api/generate");
-        QNetworkRequest req(url);
-        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-
-        QJsonObject body;
-        body["model"] = model;
-        body["keep_alive"] = 0;
-
-        m_networkManager->post(req, QJsonDocument(body).toJson());
+        this->unloadModel(model);
     }
 
     emit statusChanged("ИИ: Приостановлен (Идет обучение)", "red");
@@ -152,6 +153,180 @@ void LocalAiManager::notifyTrainingStart() {
 
 void LocalAiManager::notifyTrainingStop() {
     emit statusChanged("ИИ: Автодополнение активно", "#555555");
+}
+
+void LocalAiManager::loadModel(const QString &modelName, const QString &keepAlive)
+{
+    qInfo().noquote() << QStringLiteral("[AI] Загрузка модели %1 в память (keep_alive=%2)...")
+                             .arg(modelName, keepAlive);
+
+    QUrl url(QStringLiteral("http://127.0.0.1:11434/api/generate"));
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+
+    QJsonObject body;
+    body["model"] = modelName;
+    body["keep_alive"] = keepAlive;
+    // prompt не передаём — Ollama только прочитает веса в память
+
+    QNetworkReply *reply = m_networkManager->post(req, QJsonDocument(body).toJson());
+    connect(reply, &QNetworkReply::finished, this, [this, reply, modelName]() {
+        reply->deleteLater();
+
+        if (reply->error() == QNetworkReply::NoError) {
+            qInfo().noquote() << QStringLiteral("[AI] Итог: модель %1 загружена в память.").arg(modelName);
+            emit statusChanged(QStringLiteral("ИИ: Модель %1 загружена в память").arg(modelName), "green");
+            emit modelOperationFinished(modelName, true, true, QString());
+        } else {
+            const QString err = reply->errorString();
+            qWarning().noquote() << QStringLiteral("[AI] Итог: ошибка загрузки модели %1: %2").arg(modelName, err);
+            emit statusChanged(QStringLiteral("ИИ: Ошибка загрузки %1").arg(modelName), "red");
+            emit modelOperationFinished(modelName, true, false, err);
+        }
+    });
+}
+
+void LocalAiManager::unloadModel(const QString &modelName)
+{
+    qInfo().noquote() << QStringLiteral("[AI] Выгрузка модели %1 из памяти...").arg(modelName);
+
+    QUrl url(QStringLiteral("http://127.0.0.1:11434/api/generate"));
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+
+    QJsonObject body;
+    body["model"] = modelName;
+    body["keep_alive"] = 0; // 0 = немедленно выгрузить из ОЗУ/VRAM
+
+    QNetworkReply *reply = m_networkManager->post(req, QJsonDocument(body).toJson());
+    connect(reply, &QNetworkReply::finished, this, [this, reply, modelName]() {
+        reply->deleteLater();
+
+        if (reply->error() == QNetworkReply::NoError) {
+            qInfo().noquote() << QStringLiteral("[AI] Итог: модель %1 выгружена из памяти.").arg(modelName);
+            emit statusChanged(QStringLiteral("ИИ: Модель %1 выгружена из памяти").arg(modelName), "#555555");
+            emit modelOperationFinished(modelName, false, true, QString());
+        } else {
+            const QString err = reply->errorString();
+            qWarning().noquote() << QStringLiteral("[AI] Итог: ошибка выгрузки модели %1: %2").arg(modelName, err);
+            emit statusChanged(QStringLiteral("ИИ: Ошибка выгрузки %1").arg(modelName), "red");
+            emit modelOperationFinished(modelName, false, false, err);
+        }
+    });
+}
+
+void LocalAiManager::unloadAllModels()
+{
+    this->unloadModel(QStringLiteral("qwen-chat-7b"));
+    this->unloadModel(QStringLiteral("qwen-code-3b"));
+}
+
+bool LocalAiManager::isModelLoaded(const QString &modelName, int timeoutMs)
+{
+    // Синхронный опрос /api/ps: возвращает true, если модель присутствует в памяти Ollama.
+    QNetworkAccessManager localMgr;
+    QNetworkRequest req(QUrl(QStringLiteral("http://127.0.0.1:11434/api/ps")));
+    QNetworkReply *reply = localMgr.get(req);
+
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timer.start(timeoutMs);
+    loop.exec();
+
+    bool loaded = false;
+    if (reply->isFinished() && reply->error() == QNetworkReply::NoError) {
+        const QJsonArray arr = QJsonDocument::fromJson(reply->readAll())
+                                   .object().value("models").toArray();
+        for (const QJsonValue &v : arr) {
+            // Ollama может возвращать "qwen-chat-7b" или "qwen-chat-7b:latest"
+            const QString name = v.toObject().value("name").toString();
+            if (name == modelName || name.startsWith(modelName + QLatin1Char(':'))) {
+                loaded = true;
+                break;
+            }
+        }
+    } else if (reply->isRunning()) {
+        reply->abort();
+    }
+    reply->deleteLater();
+    return loaded;
+}
+
+void LocalAiManager::unloadAllPresentModelsOnShutdown()
+{
+    qInfo() << "[AI] Закрытие: проверка моделей в памяти Ollama (/api/ps)...";
+
+    // Синхронный опрос /api/ps с коротким таймаутом. Используем локальный
+    // менеджер и event loop, так как метод может вызываться из деструктора,
+    // когда основной m_networkManager уже готов к разрушению.
+    auto presentModels = [](int timeoutMs) -> QStringList {
+        QStringList names;
+        QNetworkAccessManager localMgr;
+        QNetworkRequest req(QUrl(QStringLiteral("http://127.0.0.1:11434/api/ps")));
+        QNetworkReply *reply = localMgr.get(req);
+
+        QEventLoop loop;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timer.start(timeoutMs);
+        loop.exec();
+
+        if (reply->isFinished() && reply->error() == QNetworkReply::NoError) {
+            const QJsonArray arr = QJsonDocument::fromJson(reply->readAll())
+                                       .object().value("models").toArray();
+            for (const QJsonValue &v : arr) {
+                const QString name = v.toObject().value("name").toString();
+                if (!name.isEmpty()) names.append(name);
+            }
+        } else if (reply->isRunning()) {
+            reply->abort();
+        }
+        reply->deleteLater();
+        return names;
+    };
+
+    const QStringList loaded = presentModels(1500);
+    if (loaded.isEmpty()) {
+        qInfo() << "[AI] В памяти нет загруженных моделей — выгрузка не требуется.";
+        return;
+    }
+
+    qInfo().noquote() << QStringLiteral("[AI] В памяти обнаружены модели: %1. Выгружаю...")
+                             .arg(loaded.join(QStringLiteral(", ")));
+
+    for (const QString &name : loaded) {
+        QNetworkAccessManager localMgr;
+        QNetworkRequest req(QUrl(QStringLiteral("http://127.0.0.1:11434/api/generate")));
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+
+        QJsonObject body;
+        body["model"] = name;
+        body["keep_alive"] = 0;
+
+        QNetworkReply *reply = localMgr.post(req, QJsonDocument(body).toJson());
+
+        QEventLoop loop;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timer.start(1500);
+        loop.exec();
+
+        if (reply->isFinished() && reply->error() == QNetworkReply::NoError) {
+            qInfo().noquote() << QStringLiteral("[AI] Закрытие: модель %1 выгружена.").arg(name);
+        } else {
+            if (reply->isRunning()) reply->abort();
+            qWarning().noquote() << QStringLiteral("[AI] Закрытие: не удалось выгрузить %1: %2")
+                                        .arg(name, reply->errorString());
+        }
+        reply->deleteLater();
+    }
 }
 
 void LocalAiManager::requestAutocomplete(const QString &prefix, const QString &suffix)
@@ -205,9 +380,17 @@ void LocalAiManager::abortChatGeneration()
 
 void LocalAiManager::requestChatGeneration(const QString &prompt, const QString &context)
 {
+    const QString codeModel = QStringLiteral("qwen-code-3b");
+    // Не допускаем скрытой загрузки модели: она должна быть загружена вручную.
+    if (!this->isModelLoaded(codeModel)) {
+        qWarning().noquote() << QStringLiteral("[AI] requestChatGeneration: модель %1 не загружена — запрос отменён").arg(codeModel);
+        emit statusChanged(QStringLiteral("ИИ: модель %1 не загружена в память").arg(codeModel), "red");
+        return;
+    }
+
     // 1. Формируем OpenAI-совместимый JSON для Ollama
     QJsonObject mainJson;
-    mainJson["model"] = "qwen-code-3b"; // Имя модели генерации кода в Ollama
+    mainJson["model"] = codeModel; // Имя модели генерации кода в Ollama
     mainJson["temperature"] = 0.2;
     mainJson["stream"] = false;
 

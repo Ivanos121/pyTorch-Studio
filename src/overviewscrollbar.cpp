@@ -1,7 +1,9 @@
 #include "overviewscrollbar.h"
+#include "breezeflatstyle.h"
 
 #include <QPainter>
 #include <QMouseEvent>
+#include <QResizeEvent>
 #include <QStyleOptionSlider>
 #include <QToolTip>
 #include <algorithm>
@@ -9,9 +11,9 @@
 OverviewScrollBar::OverviewScrollBar(Qt::Orientation orientation, QWidget *parent)
     : QScrollBar(orientation, parent)
 {
-    // Фиксированная комфортная ширина в стиле современных IDE
+    // Толщина строго как у горизонтального скроллбара редактора (единая тема).
     if (orientation == Qt::Vertical) {
-        setFixedWidth(14);
+        setFixedWidth(ScrollBarTheme::light().thickness + 1); // +1px на левую границу из QSS
     }
     setMouseTracking(true);
 }
@@ -19,6 +21,7 @@ OverviewScrollBar::OverviewScrollBar(Qt::Orientation orientation, QWidget *paren
 void OverviewScrollBar::setTotalLines(int totalLines)
 {
     m_totalLines = qMax(1, totalLines);
+    invalidateSliderRect();
     update();
 }
 
@@ -69,53 +72,57 @@ int OverviewScrollBar::yToScrollValue(int y) const
 
 QRect OverviewScrollBar::sliderRect() const
 {
+    if (m_sliderRectValid) {
+        return m_sliderRect;
+    }
     QStyleOptionSlider opt;
     initStyleOption(&opt);
-    return style()->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarSlider, this);
+    m_sliderRect = style()->subControlRect(QStyle::CC_ScrollBar, &opt, QStyle::SC_ScrollBarSlider, this);
+    m_sliderRectValid = true;
+    return m_sliderRect;
 }
 
-void OverviewScrollBar::paintEvent(QPaintEvent * /*event*/)
+void OverviewScrollBar::invalidateSliderRect()
 {
+    m_sliderRectValid = false;
+}
+
+void OverviewScrollBar::resizeEvent(QResizeEvent *event)
+{
+    QScrollBar::resizeEvent(event);
+    // Геометрия изменилась — сбрасываем кэш позиции ползунка
+    invalidateSliderRect();
+}
+
+void OverviewScrollBar::paintEvent(QPaintEvent *event)
+{
+    // 1. Трек и ползунок рисует штатный QStyle (Breeze) — ровно так же,
+    //    как у горизонтального скроллбара редактора.
+    QScrollBar::paintEvent(event);
+
+    // 2. Поверх нативной отрисовки — только маркеры и линия курсора.
+    if (m_markers.isEmpty() && m_cursorLine < 0) {
+        return;
+    }
+
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, false);
+    painter.setClipRect(rect());
 
-    // 1. Фон трека скроллбара (светлая тема, гармонирующая с вашим редактором)
-    painter.fillRect(rect(), QColor(246, 248, 250));
-    painter.setPen(QColor(225, 228, 232));
-    painter.drawLine(0, 0, 0, height()); // Тонкая левая граница
-
-    // 2. Отрисовка маркеров (ошибки, предупреждения, выделенные слова)
+    // Маркеры (ошибки, предупреждения, результаты поиска, выделения)
     const int markerX = 2;
-    const int markerW = width() - 4;
+    const int markerW = qMax(1, width() - 4);
     const int markerH = 3;
 
-    for (const ScrollMarker &marker : m_markers) {
+    for (const ScrollMarker &marker : std::as_const(m_markers)) {
         const int y = lineToY(marker.line);
         painter.fillRect(markerX, y - markerH / 2, markerW, markerH, marker.color);
     }
 
-    // 3. Отрисовка линии текущей позиции текстового курсора
+    // Линия позиции текстового курсора
     if (m_cursorLine >= 0) {
         const int cy = lineToY(m_cursorLine);
-        painter.fillRect(1, cy, width() - 2, 1, QColor(80, 90, 105, 180));
-    }
-
-    // 4. Полупрозрачный ползунок видимой области поверх маркеров
-    if (maximum() > minimum()) {
-        QRect sRect = sliderRect();
-        // Делаем минимальную высоту ползунка удобной для захвата мышью
-        if (sRect.height() < 20) {
-            sRect.setHeight(20);
-            if (sRect.bottom() > height()) {
-                sRect.moveBottom(height());
-            }
-        }
-        sRect.adjust(1, 0, -1, 0);
-
-        // Полупрозрачная заливка позволяет видеть цветные маркеры сквозь ползунок
-        painter.fillRect(sRect, QColor(110, 120, 135, 65));
-        painter.setPen(QColor(110, 120, 135, 110));
-        painter.drawRect(sRect.adjusted(0, 0, -1, -1));
+        painter.fillRect(1, cy, qMax(1, width() - 2), 1, QColor(80, 90, 105, 180));
     }
 }
 
@@ -126,16 +133,8 @@ void OverviewScrollBar::mousePressEvent(QMouseEvent *event)
         // Если клик был вне ползунка — мгновенно перемещаем ползунок в точку клика
         if (!sRect.contains(event->pos())) {
             setValue(yToScrollValue(event->pos().y()));
-            // Передаём событие дальше, чтобы сразу можно было тянуть ползунок, не отпуская кнопку
-            QMouseEvent syntheticEvent(
-                QEvent::MouseButtonPress,
-                sliderRect().center(),
-                event->globalPosition(),
-                Qt::LeftButton,
-                Qt::LeftButton,
-                event->modifiers()
-                );
-            QScrollBar::mousePressEvent(&syntheticEvent);
+            update();
+            event->accept();
             return;
         }
     }
@@ -145,6 +144,12 @@ void OverviewScrollBar::mousePressEvent(QMouseEvent *event)
 void OverviewScrollBar::mouseMoveEvent(QMouseEvent *event)
 {
     QScrollBar::mouseMoveEvent(event);
+    update();
+}
+
+void OverviewScrollBar::mouseReleaseEvent(QMouseEvent *event)
+{
+    QScrollBar::mouseReleaseEvent(event);
     update();
 }
 

@@ -33,14 +33,21 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
     bool event(QEvent *event) override;
 
 private:
     int lineToY(int line) const;
     int yToScrollValue(int y) const;
     QRect sliderRect() const;
+    void invalidateSliderRect();
 
     int m_totalLines = 1;
     int m_cursorLine = -1;
     QVector<ScrollMarker> m_markers;
+
+    // Кэш положения ползунка: не пересчитываем на каждый paintEvent (важно для больших файлов)
+    mutable QRect m_sliderRect;
+    mutable bool m_sliderRectValid = false;
 };

@@ -7,8 +7,10 @@
 #include "qhtmldelegate.h"
 #include "aipromptwidget.h"
 #include "erroroverlaywidget.h"
+#include "diagnosticcardwidget.h"
 
 #include <QJsonObject>
+#include <QCursor>
 #include <QJsonArray>
 #include <QKeyEvent>
 #include <QTimer>
@@ -20,6 +22,7 @@
 #include <QSettings>
 #include <QWheelEvent>
 #include "minimaparea.h"
+#include "breezeflatstyle.h"
 #include "ui_neuro_programm.h"
 #include <QScrollBar>
 #include <QStatusBar>
@@ -39,6 +42,7 @@
 #include <vector>
 
 QList<CodeEditor::LspErrorData> CodeEditor::currentLspErrors;
+QColor CodeEditor::s_indentGuideColor(0xb0, 0xb4, 0xbc);
 
 LineNumberArea::LineNumberArea(CodeEditor *editor)
     : QWidget(editor), codeEditor(editor)
@@ -319,6 +323,7 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
     });
 
     m_stickyScrollWidget = new StickyScrollArea(this);
+    m_stickyScrollWidget->updateGeometrySize();
     m_stickyScrollWidget->show();
 
     connect(this, &CodeEditor::updateRequest, this, [this](const QRect &rect, int dy) {
@@ -510,8 +515,19 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
     // Создаем виджет, передавая сам редактор в качестве родителя
     m_errorOverlay = new ErrorOverlayWidget(this);
 
-    // При клике на стрелки виджета перемещаем курсор редактора
-    connect(m_errorOverlay, &ErrorOverlayWidget::jumpToRequested, this, &CodeEditor::moveCursorToLineAndColumn);
+    // Переход по стрелкам плашки: курсор в позицию проблемы
+    connect(m_errorOverlay, &ErrorOverlayWidget::jumpToRequested,
+            this, &CodeEditor::moveCursorToLineAndColumn);
+
+    // Клик по стрелке открывает карточку с описанием и быстрыми исправлениями
+    connect(m_errorOverlay, &ErrorOverlayWidget::diagnosticActivated,
+            this, &CodeEditor::showDiagnosticCard);
+
+    // Перепозиционирование плашки без "прыжков" при изменении содержимого
+    connect(m_errorOverlay, &ErrorOverlayWidget::geometryDirty,
+            this, &CodeEditor::updateOverlayPosition);
+
+    m_errorOverlay->hide();
 
     // QTimer::singleShot(1000, this, [this]() {
     //     QList<QTextEdit::ExtraSelection> testSelections;
@@ -529,36 +545,19 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
     //     this->applySelectionsFromLsp(testSelections);
     // });
 
-    // Включаем горизонтальную прокрутку без переноса строк для ВСЕХ экземпляров CodeEditor (и слева, и справа)
+    // Без переноса строк: горизонтальная прокрутка для ВСЕХ экземпляров CodeEditor (и слева, и справа).
+    // Оба скроллбара всегда видимы и стилизуются централизованно через editorScrollBarStyleSheet()
+    // (Neuro_programm::applyThemeColors), поэтому локальный QSS здесь больше не нужен.
     this->setLineWrapMode(QPlainTextEdit::NoWrap);
-    this->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-
-    if (this->horizontalScrollBar()) {
-        this->horizontalScrollBar()->setStyleSheet(QStringLiteral(
-            "QScrollBar:horizontal {"
-            "  height: 10px;"
-            "  background: #f6f8fa;"
-            "  border-top: 1px solid #e1e4e8;"
-            "  margin: 0px;"
-            "}"
-            "QScrollBar::handle:horizontal {"
-            "  background: rgba(110, 120, 135, 90);"
-            "  min-width: 24px;"
-            "  border-radius: 3px;"
-            "  margin: 2px;"
-            "}"
-            "QScrollBar::handle:horizontal:hover {"
-            "  background: rgba(110, 120, 135, 150);"
-            "}"
-            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {"
-            "  width: 0px;"
-            "}"
-            ));
-    }
+    this->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    this->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
 }
 
 CodeEditor::~CodeEditor()
 {
+    // Закрываем карточку проблемы, если она открыта
+    DiagnosticCardWidget::dismiss(m_diagnosticCard);
+
     // Очищаем поп-ап автодополнения, если он существует
     if (m_popupWindow) {
         m_popupWindow->close();
@@ -618,6 +617,64 @@ void CodeEditor::updateLineNumberArea(const QRect &rect, int dy) {
     if (rect.contains(viewport()->rect())) updateLineNumberAreaWidth(0);
 }
 
+void CodeEditor::setMinimapEnabled(bool enabled)
+{
+    if (!minimapArea) {
+        return;
+    }
+
+    // Идемпотентность по СОБСТВЕННОМУ флагу, а не по isVisible():
+    // при первом открытии вкладки виджет ещё не показан, и isVisible() == false
+    // не должен блокировать первую установку геометрии.
+    if (m_minimapEnabled == enabled) {
+        return;
+    }
+
+    m_minimapEnabled = enabled;
+    minimapArea->setVisible(enabled);
+
+    if (enabled) {
+        // setVisible(true) лишь сбрасывает флаг скрытия, но НЕ назначает геометрию:
+        // после скрытия мы обнулили её в пустой QRect, и без явного вызова
+        // миникарта «включилась», оставшись 0x0 в точке (0,0).
+        const QRect cr = contentsRect();
+        const int rightOffset = (this->verticalScrollBar() && this->verticalScrollBar()->isVisible())
+                                    ? this->verticalScrollBar()->width()
+                                    : 0;
+        minimapArea->setGeometry(QRect(cr.right() - rightOffset - MINIMAP_WIDTH,
+                                       cr.top(),
+                                       MINIMAP_WIDTH,
+                                       cr.height()));
+        minimapArea->raise();
+    } else {
+        // Скрытая миникарта не должна занимать правый край и сдвигать скроллбар.
+        minimapArea->setGeometry(QRect());
+    }
+
+    // Пересчитать правые панели: стрелки ошибок, липкие строки и т.п.
+    if (m_stickyScrollWidget) {
+        m_stickyScrollWidget->updateGeometrySize();
+    }
+    updateOverlayPosition();
+    minimapArea->update();
+    update();
+}
+
+void CodeEditor::setIndentGuideColor(const QColor &color)
+{
+    s_indentGuideColor = color;
+}
+
+bool CodeEditor::isMinimapEnabled() const
+{
+    return m_minimapEnabled && minimapArea;
+}
+
+int CodeEditor::minimapVisibleWidth() const
+{
+    return isMinimapEnabled() ? MINIMAP_WIDTH : 0;
+}
+
 void CodeEditor::resizeEvent(QResizeEvent *e)
 {
     static bool isResizing = false;
@@ -641,7 +698,7 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
     updateOverlayPosition();
     int lineNumWidth = lineNumberAreaWidth();
     int foldWidth = foldingAreaWidth();
-    int mWidth = 70; // Ширина миникарты
+    const int mWidth = MINIMAP_WIDTH; // Ширина миникарты
 
     // 2. Позиционируем левые панели
     if (lineNumberArea) {
@@ -652,10 +709,19 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
     }
 
     // =========================================================================
-    // АБСОЛЮТНАЯ ЗАЩИТА ОТ КРАША: Проверяем указатель на nullptr и валидность в ОЗУ
+    // Миникарта: ТОЛЬКО когда она реально включена (однопанельный режим).
+    // Стоит СЛЕВА от вертикального скроллбара, не наезжая на него.
     // =========================================================================
     if (this->minimapArea != nullptr) {
-        minimapArea->setGeometry(QRect(cr.right() - mWidth, cr.top(), mWidth, cr.height()));
+        if (this->isMinimapEnabled()) {
+            const int rightOffset = (this->verticalScrollBar() && this->verticalScrollBar()->isVisible())
+                                        ? this->verticalScrollBar()->width()
+                                        : 0;
+            minimapArea->setGeometry(QRect(cr.right() - rightOffset - mWidth, cr.top(), mWidth, cr.height()));
+            minimapArea->raise();
+        } else {
+            minimapArea->setGeometry(QRect());
+        }
     }
 
     // Вместо прямой строки setViewportMargins вызываем метод обновления с фиксом:
@@ -667,6 +733,25 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
 
     // Единое позиционирование панели ошибок (учитывает видимость миникарты и скроллбар)
     this->updateOverlayPosition();
+
+    // Финальная установка геометрии миникарты: срабатывает и при первом показе вкладки,
+    // и при переключении сплит-режима, т.к. ориентируется на флаг, а не на isVisible().
+    if (this->minimapArea) {
+        if (this->isMinimapEnabled()) {
+            const int rightOffset = (this->verticalScrollBar() && this->verticalScrollBar()->isVisible())
+                                        ? this->verticalScrollBar()->width()
+                                        : 0;
+            minimapArea->setGeometry(QRect(cr.right() - rightOffset - MINIMAP_WIDTH, cr.top(), MINIMAP_WIDTH, cr.height()));
+            minimapArea->raise();
+        } else {
+            minimapArea->setGeometry(QRect());
+        }
+    }
+
+    // Липкие строки должны оставаться над текстом после пересчёта геометрии
+    if (m_stickyScrollWidget) {
+        m_stickyScrollWidget->raise();
+    }
 
     isResizing = false;
 }
@@ -874,6 +959,13 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent *event)
 
 void CodeEditor::keyPressEvent(QKeyEvent *e)
 {
+    // Esc закрывает карточку проблемы
+    if (e->key() == Qt::Key_Escape && m_diagnosticCard) {
+        closeDiagnosticCard();
+        e->accept();
+        return;
+    }
+
     // Масштаб с клавиатуры
     if (e->modifiers() & Qt::ControlModifier) {
         if (e->key() == Qt::Key_Plus || e->key() == Qt::Key_Equal) {
@@ -1257,13 +1349,128 @@ QString CodeEditor::textUnderCursor() const
     return tc.selectedText(); // Возвращаем чистый текст (например: "nn" или "Linear")
 }
 
-// 1. ПЕРЕРАСЧЕТ ОТСТУПОВ PYTHON НА ЛЕТУ
+// 1. ПЕРЕРАСЧЕТ ОТСТУПОВ И ЗАГОЛОВКОВ БЛОКОВ PYTHON НА ЛЕТУ
+namespace {
+
+// Отступ строки в символах (таб = 4 пробела, как в setTabStopDistance).
+int pyIndent(const QString &text)
+{
+    int spaces = 0;
+    for (const QChar &ch : text) {
+        if (ch == QLatin1Char(' ')) spaces += 1;
+        else if (ch == QLatin1Char('\t')) spaces += 4;
+        else break;
+    }
+    return spaces;
+}
+
+// Убирает хвостовой комментарий "# ...", не находящийся внутри строки/скобок.
+// Нужен, чтобы "if x:  # comment" распознавался как заголовок блока.
+QString pyStripTrailingComment(const QString &line)
+{
+    bool inSingle = false, inDouble = false;
+    for (int i = 0; i < line.size(); ++i) {
+        const QChar ch = line.at(i);
+        if (ch == QLatin1Char('\\')) { ++i; continue; }
+        if (ch == QLatin1Char('\'') && !inDouble) { inSingle = !inSingle; continue; }
+        if (ch == QLatin1Char('"') && !inSingle) { inDouble = !inDouble; continue; }
+        if (ch == QLatin1Char('#') && !inSingle && !inDouble) {
+            return line.left(i);
+        }
+    }
+    return line;
+}
+
+// Является ли строка заголовком блока Python по грамматике (строго без "угадывания"):
+//  def / async def / class / if / elif / else / for / async for / while /
+//  try / except / finally / with / async with / match / case
+// Плюс "case" может идти без двоеточия только в ошибках, поэтому требуем ':'.
+bool pyIsBlockHeader(const QString &text)
+{
+    QString code = pyStripTrailingComment(text).trimmed();
+    if (!code.endsWith(QLatin1Char(':'))) {
+        return false;
+    }
+    code.chop(1);
+    code = code.trimmed();
+    if (code.isEmpty()) {
+        return false;
+    }
+
+    static const QStringList kBlockKeywords = {
+        QStringLiteral("def"),    QStringLiteral("async def"),
+        QStringLiteral("class"),
+        QStringLiteral("if"),     QStringLiteral("elif"),   QStringLiteral("else"),
+        QStringLiteral("for"),    QStringLiteral("async for"),
+        QStringLiteral("while"),
+        QStringLiteral("try"),    QStringLiteral("except"), QStringLiteral("finally"),
+        QStringLiteral("with"),   QStringLiteral("async with"),
+        QStringLiteral("match"),  QStringLiteral("case")
+    };
+
+    for (const QString &kw : kBlockKeywords) {
+        if (code == kw) return true;
+        if (kw.contains(QLatin1Char(' '))) {
+            // "async def" / "async for" / "async with"
+            if (code.startsWith(kw + QLatin1Char(' ')) || code.startsWith(kw + QLatin1Char('('))) {
+                return true;
+            }
+        } else if (code.startsWith(kw + QLatin1Char(' ')) || code.startsWith(kw + QLatin1Char('('))) {
+            // "def f(" / "if x" / "for i in ..." / "except ValueError" / "case 1"
+            return true;
+        }
+    }
+    return false;
+}
+
+// Продолжение многострочного выражения: строка открывает скобку и не закрывает её.
+bool pyOpensBracket(const QString &text)
+{
+    QString code = pyStripTrailingComment(text);
+    int depth = 0;
+    bool inSingle = false, inDouble = false;
+    for (const QChar &ch : code) {
+        if (ch == QLatin1Char('\\')) continue;
+        if (ch == QLatin1Char('\'') && !inDouble) { inSingle = !inSingle; continue; }
+        if (ch == QLatin1Char('"') && !inSingle) { inDouble = !inDouble; continue; }
+        if (inSingle || inDouble) continue;
+        if (ch == QLatin1Char('(') || ch == QLatin1Char('[') || ch == QLatin1Char('{')) ++depth;
+        else if (ch == QLatin1Char(')') || ch == QLatin1Char(']') || ch == QLatin1Char('}')) --depth;
+    }
+    return depth > 0;
+}
+
+// Многострочная строка (docstring / '''...''')
+bool pyOpensTripleQuote(const QString &text, QChar &quoteChar)
+{
+    int idx1 = text.indexOf(QStringLiteral("\"\"\""));
+    int idx2 = text.indexOf(QStringLiteral("'''"));
+    int idx = -1;
+    if (idx1 >= 0 && (idx2 < 0 || idx1 < idx2)) { idx = idx1; quoteChar = QLatin1Char('"'); }
+    else if (idx2 >= 0) { idx = idx2; quoteChar = QLatin1Char('\''); }
+    if (idx < 0) return false;
+
+    const QString triple(3, quoteChar);
+    // если в этой же строке после открытия есть закрытие — это не незакрытый литерал
+    return text.indexOf(triple, idx + 3) < 0;
+}
+
+} // namespace
+
 void CodeEditor::updateFoldingData()
 {
     QTextBlock block = document()->begin();
+
+    // Состояние многострочных конструкций, чтобы не считать отступы внутри них.
+    bool inTriple = false;
+    QChar tripleChar = QLatin1Char('"');
+    bool inContinuation = false;   // продолжение выражения в скобках
+    bool prevEndsWithBackslash = false;
+
     while (block.isValid())
     {
-        QString text = block.text();
+        const QString text = block.text();
+
         // Избегаем конфликта имён: переменная называется foldData
         FolderBlockData *foldData = static_cast<FolderBlockData*>(block.userData());
         if (!foldData) {
@@ -1271,23 +1478,68 @@ void CodeEditor::updateFoldingData()
             block.setUserData(foldData);
         }
 
-        // Считаем уровень отступа (количество пробелов)
-        int spaces = 0;
-        for (int i = 0; i < text.length(); ++i) {
-            if (text[i] == ' ') spaces++;
-            else if (text[i] == '\t') spaces += 4;
-            else break;
-        }
-        foldData->indentLevel = spaces;
+        const QString trimmed = text.trimmed();
+        const int indent = pyIndent(text);
+        const bool isBlank = trimmed.isEmpty();
 
-        // Помечаем ключевые слова Python как начало сворачивания
-        QString trimmed = text.trimmed();
-        if (trimmed.startsWith("def ") || trimmed.startsWith("class ")) {
-            foldData->isFoldStart = true;
+        // ---- Отступ: внутри многострочных литералов/выражений он не задаёт уровень ----
+        const bool skipIndent = inTriple || inContinuation || prevEndsWithBackslash || isBlank;
+        foldData->indentLevel = indent;
+        foldData->isHeader = false;
+        foldData->isFoldStart = false;
+
+        // Обновляем состояние многострочных конструкций
+        if (inTriple) {
+            const QString triple(3, tripleChar);
+            if (text.indexOf(triple) >= 0) {
+                inTriple = false;
+            }
         } else {
-            foldData->isFoldStart = false;
+            QChar qc;
+            if (pyOpensTripleQuote(text, qc)) {
+                inTriple = true;
+                tripleChar = qc;
+            } else if (!skipIndent) {
+                const bool opensBracket = pyOpensBracket(text);
+                if (opensBracket) inContinuation = true;
+                else if (!inContinuation && (text.count(QLatin1Char(')')) + text.count(QLatin1Char(']')) +
+                                             text.count(QLatin1Char('}'))) > 0) {
+                    inContinuation = false;
+                }
+            } else if (inContinuation) {
+                const int opens  = text.count(QLatin1Char('(')) + text.count(QLatin1Char('[')) + text.count(QLatin1Char('{'));
+                const int closes = text.count(QLatin1Char(')')) + text.count(QLatin1Char(']')) + text.count(QLatin1Char('}'));
+                if (closes > opens) inContinuation = false;
+            }
+        }
+        prevEndsWithBackslash = !isBlank && text.endsWith(QLatin1Char('\\'));
+
+        // ---- Заголовок блока: только вне многострочных выражений ----
+        if (!isBlank && !inTriple && !inContinuation && !prevEndsWithBackslash) {
+            foldData->isHeader = pyIsBlockHeader(text);
         }
 
+        // ---- Реальное начало блока: следующий непустой отступ больше текущего ----
+        if (foldData->isHeader) {
+            QTextBlock next = block.next();
+            while (next.isValid() && next.text().trimmed().isEmpty()) next = next.next();
+            if (next.isValid()) {
+                const QString nextTrim = pyStripTrailingComment(next.text()).trimmed();
+                // комментарий, идущий сразу с отступом больше — тоже часть блока
+                const bool nextIsComment = nextTrim.startsWith(QLatin1Char('#'));
+                const int nextIndent = pyIndent(next.text());
+                if (nextIndent > indent || (nextIsComment && nextIndent >= indent)) {
+                    foldData->isFoldStart = true;
+                }
+            }
+        }
+        // Совместимость: "def "/"class " всегда были точками сворачивания.
+        if (!isBlank && !foldData->isFoldStart &&
+            (trimmed.startsWith(QStringLiteral("def ")) ||
+             trimmed.startsWith(QStringLiteral("class ")) ||
+             trimmed.startsWith(QStringLiteral("async def ")))) {
+            foldData->isFoldStart = true;
+        }
         block = block.next();
     }
 }
@@ -1384,6 +1636,132 @@ void CodeEditor::foldingAreaMousePressEvent(QMouseEvent *event)
     m_foldingArea->update();
 }
 
+void CodeEditor::paintIndentGuides(QPainter *painter, const QRect &clip)
+{
+    if (!painter || document()->isEmpty()) {
+        return;
+    }
+
+    QTextBlock firstBlock = firstVisibleBlock();
+    if (!firstBlock.isValid()) {
+        return;
+    }
+
+    const QFontMetrics fm(this->font());
+    const qreal spaceWidth = fm.horizontalAdvance(QLatin1Char(' '));
+    if (spaceWidth <= 0) {
+        return;
+    }
+    const qreal indentStep = spaceWidth * 4.0; // tabstop = 4 пробела (setTabStopDistance)
+
+    // Геометрия самой левой колонки текста (после номеров строк и фолдинга)
+    const QPointF origin = contentOffset();
+    const qreal baseLeftX = blockBoundingGeometry(firstBlock).translated(origin).left();
+
+    // Переиспользуемый буфер: без аллокации на каждый кадр
+    QVector<int> wireTop;   // wireTop[lvl] = Y открытия провода уровня lvl (-1 = закрыт)
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, false);
+    painter->setPen(QPen(s_indentGuideColor, 1, Qt::SolidLine));
+
+    // Замыкает провод уровня lvl: рисует СТРОГО ОДИН непрерывный сегмент.
+    auto closeWire = [&](int lvl, int bottomY) {
+        if (lvl < 0 || lvl >= wireTop.size()) return;
+        const int openY = wireTop[lvl];
+        if (openY < 0) return;
+        if (bottomY > openY) {
+            const int x = static_cast<int>(baseLeftX + lvl * indentStep) + 1;
+            painter->drawLine(x, openY, x, bottomY);
+        }
+        // После закрытия провод больше не может «болтаться» ниже — стоп на последней строке блока.
+        wireTop[lvl] = -1;
+    };
+
+    // Индекс текущего уровня отступа кода (не «догадки», а фактические отступы строк).
+    QTextBlock block = firstBlock;
+    while (block.isValid()) {
+        const qreal topQ = blockBoundingGeometry(block).translated(origin).top();
+        if (topQ > clip.bottom()) {
+            break;
+        }
+
+        const int top = static_cast<int>(topQ);
+        const int bottom = top + static_cast<int>(blockBoundingRect(block).height());
+
+        if (!block.isVisible()) {
+            block = block.next();
+            continue;
+        }
+
+        const QString text = block.text();
+        const bool isBlank = text.trimmed().isEmpty();
+
+        // Пустая строка не открывает и не закрывает провода — провод через неё тянется,
+        // но её собственная высота к сегменту не добавляется (как в VS Code).
+        if (isBlank) {
+            block = block.next();
+            continue;
+        }
+
+        const FolderBlockData *foldData = static_cast<const FolderBlockData *>(block.userData());
+        const int indent = foldData ? foldData->indentLevel : pyIndent(text);
+        const int level = qMax(0, indent / 4); // количество открытых проводов для этой строки
+
+        // 1. Уровни ВЫШЕ текущего: их блок закончился на предыдущей строке.
+        // Закрываем ровно по низу последней строки блока — провод не уходит ниже.
+        for (int lvl = wireTop.size() - 1; lvl > level - 1; --lvl) {
+            if (lvl < 0) continue;
+            closeWire(lvl, top);
+        }
+        while (wireTop.size() > level) {
+            wireTop.removeLast();
+        }
+
+        // 2. Открываем недостающие уровни на текущей строке
+        while (wireTop.size() < level) {
+            wireTop.append(top);
+        }
+
+        // 3. Продлеваем открытые провода до низа текущей строки
+        for (int lvl = 0; lvl < wireTop.size(); ++lvl) {
+            if (wireTop.at(lvl) < 0) continue;
+            const int x = static_cast<int>(baseLeftX + lvl * indentStep) + 1;
+            // lineX должен стоять слева от самого текста строки, чтобы не залезать в символы
+            if (x >= static_cast<int>(baseLeftX + indent * spaceWidth)) continue;
+            painter->drawLine(x, top, x, bottom);
+        }
+
+        block = block.next();
+    }
+
+    // 4. Закрываем всё, что осталось открытым ниже видимой области.
+    //    Без «болтания»: обрезаем провод по низу последней видимой строки в clip,
+    //    а не по clip.bottom() (иначе провод уезжает в пустую область под код).
+    const int lastVisibleBottom = qMin(clip.bottom(), bottomOfLastVisibleBlock(firstBlock, clip));
+    for (int lvl = wireTop.size() - 1; lvl >= 0; --lvl) {
+        closeWire(lvl, lastVisibleBottom);
+    }
+
+    painter->restore();
+}
+
+int CodeEditor::bottomOfLastVisibleBlock(const QTextBlock &from, const QRect &clip)
+{
+    const QPointF origin = contentOffset();
+    int lastBottom = 0;
+    QTextBlock block = from;
+    while (block.isValid()) {
+        const qreal topQ = blockBoundingGeometry(block).translated(origin).top();
+        if (topQ > clip.bottom()) break;
+        if (block.isVisible()) {
+            lastBottom = static_cast<int>(topQ) + static_cast<int>(blockBoundingRect(block).height());
+        }
+        block = block.next();
+    }
+    return lastBottom;
+}
+
 void CodeEditor::paintEvent(QPaintEvent *e)
 {
     // =========================================================================
@@ -1408,14 +1786,17 @@ void CodeEditor::paintEvent(QPaintEvent *e)
     painter.setFont(this->font());
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    // Настройка пера для Indent Guides
-    QPen indentPen;
-    indentPen.setColor(QColor(0xb0b4bc)); // Breeze Light серый
-    indentPen.setWidth(1);
-    indentPen.setStyle(Qt::SolidLine);
+    // =========================================================================
+    // 1.5. ВЕРТИКАЛЬНЫЕ ПРОВОДА ОТСТУПОВ (indent guides) ПО СТАНДАРТУ PYTHON
+    // =========================================================================
+    // Рисуем ДО текста, чтобы линии уходили под символы (как в VS Code / PyCharm).
+    // Один проход по видимым строкам: провод уровня L начинается на первой строке,
+    // где отступ > L*4, и тянется непрерывно (через пустые и комментарные строки)
+    // до строки с отступом <= L*4. Цвет — строго один для всех проводов.
+    this->paintIndentGuides(&painter, e->rect());
 
     // =========================================================================
-    // 2. ЦИКЛ ОБХОДА: НАПРАВЛЯЮЩИЕ, ПЛАШКИ И ИНЛАЙН-ЗНАЧЕНИЯ
+    // 2. ЦИКЛ ОБХОДА: ПЛАШКИ СВОРАЧИВАНИЯ И ИНЛАЙН-ЗНАЧЕНИЯ
     // =========================================================================
     QTextBlock block = firstVisibleBlock();
     int blockNumber = block.blockNumber();
@@ -1430,103 +1811,9 @@ void CodeEditor::paintEvent(QPaintEvent *e)
             QString trimmedText = text.trimmed();
             FolderBlockData *foldData = static_cast<FolderBlockData*>(block.userData());
             QTextLayout *layoutObj = block.layout();
+            Q_UNUSED(foldData);
 
-            // -----------------------------------------------------------------
-            // А. НАДЁЖНЫЙ РАСЧЕТ И ОТРИСОВКА INDENT GUIDES (БЕЗ РАЗРЫВОВ)
-            // -----------------------------------------------------------------
-            // -----------------------------------------------------------------
-            // РАСЧЕТ И ОТРИСОВКА INDENT GUIDES (БЕЗ ПЕРЕСЕЧЕНИЯ КОММЕНТАРИЕВ И ТЕКСТА)
-            // -----------------------------------------------------------------
-            //QString trimmedText = text.trimmed();
-
-            // Считаем фактический физический отступ текущей строки
-            int actualSpaces = 0;
-            for (const QChar &ch : text) {
-                if (ch == QLatin1Char(' ')) actualSpaces++;
-                else if (ch == QLatin1Char('\t')) actualSpaces += 4;
-                else break;
-            }
-
-            // Комментарий с 0 отступом (как строка 67) НЕ является проходным - он в корне файла!
-            bool isZeroIndentComment = (actualSpaces == 0 && trimmedText.startsWith(QLatin1Char('#')));
-
-            // Проходными считаются ТОЛЬКО:
-            // 1) полностью пустые строки
-            // 2) комментарии, которые уже сдвинуты вправо (внутри блока)
-            // 3) одиночные скобки
-            bool isThroughLine = !isZeroIndentComment && (
-                                     trimmedText.isEmpty() ||
-                                     trimmedText.startsWith(QLatin1Char('#')) ||
-                                     trimmedText == QStringLiteral(")") ||
-                                     trimmedText == QStringLiteral("]") ||
-                                     trimmedText == QStringLiteral("}"));
-
-            int leadingSpaces = actualSpaces;
-
-            if (isThroughLine) {
-                // Ищем отступ следующей строки кода
-                QTextBlock lookAhead = block.next();
-                int nextSpaces = 0;
-                while (lookAhead.isValid()) {
-                    QString nextTrim = lookAhead.text().trimmed();
-                    if (!nextTrim.isEmpty() && !nextTrim.startsWith(QLatin1Char('#')) &&
-                        nextTrim != QStringLiteral(")") && nextTrim != QStringLiteral("]") && nextTrim != QStringLiteral("}")) {
-                        for (const QChar &ch : lookAhead.text()) {
-                            if (ch == QLatin1Char(' ')) nextSpaces++;
-                            else if (ch == QLatin1Char('\t')) nextSpaces += 4;
-                            else break;
-                        }
-                        break;
-                    }
-                    lookAhead = lookAhead.next();
-                }
-
-                // Ищем отступ предыдущей строки кода
-                QTextBlock lookBack = block.previous();
-                int prevSpaces = 0;
-                while (lookBack.isValid()) {
-                    QString prevTrim = lookBack.text().trimmed();
-                    if (!prevTrim.isEmpty() && !prevTrim.startsWith(QLatin1Char('#')) &&
-                        prevTrim != QStringLiteral(")") && prevTrim != QStringLiteral("]") && prevTrim != QStringLiteral("}")) {
-                        for (const QChar &ch : lookBack.text()) {
-                            if (ch == QLatin1Char(' ')) prevSpaces++;
-                            else if (ch == QLatin1Char('\t')) prevSpaces += 4;
-                            else break;
-                        }
-                        break;
-                    }
-                    lookBack = lookBack.previous();
-                }
-
-                leadingSpaces = qMax(nextSpaces, prevSpaces);
-            }
-
-            int currentLevel = leadingSpaces / 4;
-
-            if (currentLevel > 0) {
-                painter.save();
-                painter.setRenderHint(QPainter::Antialiasing, false);
-                painter.setPen(indentPen);
-                painter.setFont(this->font()); // Гарантирует актуальный размер при зуме
-
-                // Точные метрики текущего отмасштабированного шрифта
-                QFontMetrics fm(this->font());
-                qreal spaceWidth = fm.horizontalAdvance(QLatin1Char(' '));
-                qreal indentStep = spaceWidth * 4.0;
-                qreal baseLeftX = blockBoundingGeometry(block).translated(contentOffset()).left();
-
-                for (int lvl = 1; lvl <= currentLevel; ++lvl) {
-                    qreal targetX = baseLeftX + ((lvl - 1) * indentStep);
-
-                    if (!trimmedText.isEmpty() && (targetX >= baseLeftX + (actualSpaces * spaceWidth))) {
-                        continue;
-                    }
-
-                    int lineX = static_cast<int>(targetX) + 1;
-                    painter.drawLine(lineX, blockTop, lineX, blockBottom);
-                }
-                painter.restore();
-            }
+            // Провода отступов отрисованы выше одним проходом (paintIndentGuides).
 
             // -----------------------------------------------------------------
             // Б. ВСТРОЕННАЯ ИНЖЕКЦИЯ INLINE VALUES VIEW
@@ -1588,7 +1875,7 @@ void CodeEditor::paintEvent(QPaintEvent *e)
     // =========================================================================
     // 3. ИНТЕГРИРОВАННЫЙ ВЫВОД ИНТЕРАКТИВНОЙ ЛУПЫ С ПОДСВЕТКОЙ СИНТАКСИСА
     // =========================================================================
-    if (this->property("showMinimapLens").toBool() && this->minimapArea != nullptr)
+    if (this->property("showMinimapLens").toBool() && this->isMinimapEnabled())
     {
         painter.save();
         painter.setRenderHint(QPainter::Antialiasing, true);
@@ -2198,6 +2485,12 @@ void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &
         issue.column = qMax(0, selection.cursor.selectionStart() - blockStartPos);
         issue.message = selection.format.toolTip();
         issue.isError = (selection.format.underlineColor() == Qt::red);
+        issue.severity = issue.isError ? 1 : 2;
+        issue.endLine = selection.cursor.block().blockNumber();
+        issue.endColumn = qMax(issue.column,
+                               selection.cursor.selectionEnd()
+                                   - document()->findBlock(selection.cursor.selectionEnd()).position());
+        issue.code = selection.format.property(QTextFormat::UserProperty).toString();
 
         overlayIssues.push_back(issue);
 
@@ -2301,69 +2594,20 @@ void CodeEditor::showQuickFixMenu(const QList<QuickFixAction>& fixes)
     int currentLine = cursor.blockNumber();
 
     // =========================================================================
-    // БРОНИРОВАННЫЙ ГЕНЕРАТОР: Извлекаем ошибки прямо из EXTRA SELECTIONS ЭКРАНА!
-    // Это на 100% убирает гонку данных и рассинхрон с асинхронными массивами.
+    // Генератор авто-исправлений общий с карточкой проблемы:
+    // buildQuickFixesForLine() учитывает текст строки и сообщение линтера.
     // =========================================================================
-    bool hasLineError = false;
-    QString detectedMessage = "";
-
-    // 1. Сначала ищем текстовое описание ошибки в глобальном массиве (запасной вариант)
+    QString detectedMessage;
     for (const auto& error : std::as_const(Neuro_programm::globalLspErrors)) {
         if (error.line == currentLine) {
-            hasLineError = true;
-            detectedMessage = error.message.toLower();
+            detectedMessage = error.message;
             break;
         }
     }
 
-    // 2. ГРАФИЧЕСКАЯ ПРОВЕРКА: Проверяем, нарисован ли на текущей строке красный маркер ошибки
-    if (!hasLineError) {
-        for (const auto& selection : std::as_const(m_currentLspSelections)) {
-            if (selection.cursor.blockNumber() == currentLine) {
-                hasLineError = true;
-                // Если текст ошибки не долетел, берем содержимое самой строки для контекста
-                detectedMessage = selection.cursor.block().text().toLower();
-                break;
-            }
-        }
-    }
-
-    // 3. ПРИНУДИТЕЛЬНО РАЗДЕЛЯЕМ МЕНЮ НА ОСНОВЕ АНАЛИЗА СТРОКИ
-    if (hasLineError)
-    {
-        // Получаем чистый текст текущей строки для точного распознавания имени модуля
-        QString lineText = cursor.block().text().trimmed();
-
-        // СЛУЧАЙ А: Если строка начинается с "import " (неиспользуемый импорт)
-        if (lineText.startsWith("import ") || lineText.startsWith("from ") ||
-            detectedMessage.contains("unused") || detectedMessage.contains("imported but") ||
-            detectedMessage.contains("не используется") || detectedMessage.contains("импортирован"))
-        {
-            // Вытаскиваем имя импортированного модуля (последнее слово в строке)
-            QString moduleName = lineText.split(' ').last().remove(';').trimmed();
-            if (moduleName.isEmpty() || moduleName.length() > 20) {
-                moduleName = "библиотеки";
-            }
-
-            QuickFixAction customFix;
-            customFix.title = "💡 Удалить неиспользуемый импорт [" + moduleName + "]";
-            customFix.newText = ""; // Флаг для полного удаления строки
-            customFix.startLine = currentLine;
-            customFix.endLine = currentLine;
-
-            finalFixes.prepend(customFix); // Выталкиваем в самый верх меню
-        }
-        // СЛУЧАЙ Б: Если это грубая опечатка или синтаксический мусор (ff fff, if True без двоеточия)
-        else
-        {
-            QuickFixAction customFix;
-            customFix.title = "💡 Очистить строку от синтаксического мусора";
-            customFix.newText = "";
-            customFix.startLine = currentLine;
-            customFix.endLine = currentLine;
-
-            finalFixes.prepend(customFix); // Выталкиваем в самый верх меню
-        }
+    const QList<QuickFixAction> generated = buildQuickFixesForLine(currentLine, detectedMessage);
+    for (const auto &fix : generated) {
+        finalFixes.prepend(fix);
     }
 
     // =========================================================================
@@ -2398,36 +2642,7 @@ void CodeEditor::showQuickFixMenu(const QList<QuickFixAction>& fixes)
     QAction* selectedAction = menu->exec(globalCursorPos);
 
     if (selectedAction) {
-        QuickFixAction fix = selectedAction->data().value<QuickFixAction>();
-        QTextCursor editCursor = this->textCursor();
-
-        // Наш кастомный С++ фикс удаления строки
-        if (fix.newText.isEmpty() && fix.title.startsWith("💡"))
-        {
-            editCursor.movePosition(QTextCursor::StartOfBlock);
-            editCursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-            editCursor.beginEditBlock();
-            editCursor.removeSelectedText();
-            editCursor.deleteChar(); // Схлопываем пустую строку
-            editCursor.endEditBlock();
-        }
-        // Серверный WorkspaceEdit от Rope
-        else if (!fix.newText.isEmpty())
-        {
-            QTextDocument* doc = this->document();
-            QTextCursor lspCursor(doc);
-            QTextBlock startBlock = doc->findBlockByLineNumber(fix.startLine);
-            int startPos = startBlock.position() + fix.startChar;
-            lspCursor.setPosition(startPos);
-
-            QTextBlock endBlock = doc->findBlockByLineNumber(fix.endLine);
-            int endPos = endBlock.position() + fix.endChar;
-            lspCursor.setPosition(endPos, QTextCursor::KeepAnchor);
-
-            lspCursor.beginEditBlock();
-            lspCursor.insertText(fix.newText);
-            lspCursor.endEditBlock();
-        }
+        applyQuickFix(selectedAction->data().value<QuickFixAction>());
     }
     menu->deleteLater();
 }
@@ -2444,6 +2659,11 @@ bool CodeEditor::event(QEvent *event)
             activeHover->close();
             activeHover->deleteLater();
             this->setProperty("currentHoverWidget", QVariant());
+        }
+        // Ушли из редактора — прячем карточку проблемы (если курсор не над ней)
+        if (m_diagnosticCard && m_diagnosticCard->isVisible()
+            && !m_diagnosticCard->frameGeometry().contains(QCursor::pos())) {
+            closeDiagnosticCard();
         }
     }
     else if (event->type() == QEvent::MouseMove)
@@ -2889,8 +3109,18 @@ QWidget* CodeEditor::createEditorWithMinimap(QWidget *parent, CodeEditor* &outEd
     // Записываем карту во внутреннее приватное поле редактора
     outEditor->minimapArea = outMinimap;
 
-    // Скрываем нативный тонкий скроллбар Qt, так как миникарта заменяет его функцию
-    outEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // Вертикальный скроллбар НЕ скрываем: миникарта ставится рядом с ним слева,
+    // а в режиме сплита миникарта просто прячется (CodeEditor::setMinimapEnabled).
+    outEditor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+
+    // Флаг и геометрия миникарты устанавливаются СРАЗУ при создании,
+    // а не после первого resize/переключения сплита (иначе при первом открытии
+    // файла миникарта не отображалась).
+    outEditor->m_minimapEnabled = true;
+    outMinimap->setGeometry(QRect(outEditor->contentsRect().right() - MINIMAP_WIDTH,
+                                  outEditor->contentsRect().top(),
+                                  MINIMAP_WIDTH,
+                                  outEditor->contentsRect().height()));
 
     // Принудительно включаем отображение элементов
     outMinimap->show();
@@ -3794,19 +4024,31 @@ void CodeEditor::updateOverlayPosition()
 {
     if (!m_errorOverlay) return;
 
-    // 1. Принудительно пересчитываем геометрию оверлея под актуальный текст
+    // 0. Пустая плашка не занимает места в правом верхнем углу
+    if (m_errorOverlay->isEmpty()) {
+        m_errorOverlay->hide();
+        return;
+    }
+    if (!m_errorOverlay->isVisible()) {
+        m_errorOverlay->show();
+    }
+
+    // 1. Пересчитываем размер под фиксированный набор элементов (иконки + цифры + стрелки)
     m_errorOverlay->adjustSize();
 
-    // 2. Учитываем ширину миникарты ТОЛЬКО если она реально существует и видима на экране
+    // 2. Учитываем ширину миникарты ТОЛЬКО если она реально существует и включена
     int minimapWidth = 0;
-    if (this->minimapArea && this->minimapArea->isVisible()) {
+    if (this->minimapArea && this->isMinimapEnabled() && this->minimapArea->width() > 0) {
         minimapWidth = this->minimapArea->width();
     }
 
-    // 3. Учитываем вертикальный скроллбар (OverviewScrollBar), если он виден
+    // 3. Учитываем вертикальный скроллбар (OverviewScrollBar) по политике показа,
+    //    а не по isVisible(): до первого показа вкладки isVisible() ещё false,
+    //    из-за чего плашка "прыгала" вправо на ширину скроллбара.
     int scrollbarWidth = 0;
-    if (this->verticalScrollBar() && this->verticalScrollBar()->isVisible()) {
-        scrollbarWidth = this->verticalScrollBar()->width();
+    QScrollBar *vbar = this->verticalScrollBar();
+    if (vbar && vbar->isVisibleTo(this)) {
+        scrollbarWidth = vbar->width();
     }
 
     // Фиксированный отступ слева от миникарты или скроллбара
@@ -3820,6 +4062,26 @@ void CodeEditor::updateOverlayPosition()
     // 4. Устанавливаем координаты и поднимаем поверх текста
     m_errorOverlay->move(targetX, topMargin);
     m_errorOverlay->raise();
+
+    // 5. Открытая карточка проблемы следует за плашкой
+    if (m_diagnosticCard) {
+        if (m_diagnosticCard->isVisible()) {
+            m_diagnosticCard->popupAt(diagnosticCardAnchor());
+        }
+    }
+}
+
+void CodeEditor::scrollContentsBy(int dx, int dy)
+{
+    QPlainTextEdit::scrollContentsBy(dx, dy);
+
+    // Плашка не зависит от прокрутки, но остаётся поверх текста
+    if (m_errorOverlay && m_errorOverlay->isVisible()) {
+        m_errorOverlay->raise();
+    }
+    if (m_diagnosticCard && m_diagnosticCard->isVisible()) {
+        m_diagnosticCard->popupAt(diagnosticCardAnchor());
+    }
 }
 
 void CodeEditor::moveCursorToLineAndColumn(int line, int column) {
@@ -3837,6 +4099,190 @@ void CodeEditor::moveCursorToLineAndColumn(int line, int column) {
         }
 
         this->setFocus();
+    }
+}
+
+// =========================================================================
+// КАРТОЧКА ПРОБЛЕМЫ (открывается по клику на стрелки плашки диагностики)
+// =========================================================================
+QPoint CodeEditor::diagnosticCardAnchor() const
+{
+    if (!m_errorOverlay || !m_errorOverlay->isVisible()) {
+        return this->mapToGlobal(QPoint(this->width() / 2, 12));
+    }
+
+    // Правый верхний угол плашки — карточка раскрывается под ней
+    const QRect g = m_errorOverlay->geometry();
+    return m_errorOverlay->mapToGlobal(QPoint(qMax(0, g.width() - 8), g.height() + 6));
+}
+
+void CodeEditor::closeDiagnosticCard()
+{
+    DiagnosticCardWidget::dismiss(m_diagnosticCard);
+    if (m_errorOverlay) {
+        m_errorOverlay->closeCard();
+    }
+}
+
+void CodeEditor::showDiagnosticCard(const DiagnosticIssue &issue)
+{
+    // 1. Всегда ставим курсор в позицию проблемы
+    moveCursorToLineAndColumn(issue.line, issue.column);
+
+    // 2. Пересоздаём карточку (старая закрывается)
+    DiagnosticCardWidget::dismiss(m_diagnosticCard);
+
+    auto *card = new DiagnosticCardWidget(this);
+    m_diagnosticCard = card;
+
+    // 3. Содержимое проблемы
+    card->setIssue(issue);
+
+    // 4. Быстрые исправления для этой строки
+    QStringList titles;
+    const QList<QuickFixAction> fixes = buildQuickFixesForLine(issue.line, issue.message, &titles);
+    card->setFixes(titles);
+
+    connect(card, &DiagnosticCardWidget::fixRequested, this, [this, fixes](int index) {
+        if (index < 0 || index >= fixes.size()) return;
+        applyQuickFix(fixes.at(index));
+        closeDiagnosticCard();
+    });
+
+    connect(card, &DiagnosticCardWidget::fixAllRequested, this, [this]() {
+        applyAllQuickFixes();
+        closeDiagnosticCard();
+    });
+
+    connect(card, &DiagnosticCardWidget::dismissed, this, [this, card]() {
+        // Плашка сбрасывает "карточка открыта", чтобы hover не держал флаг
+        if (m_errorOverlay) {
+            m_errorOverlay->closeCard();
+        }
+        Q_UNUSED(card);
+    });
+
+    card->popupAt(diagnosticCardAnchor());
+}
+
+// Собирает доступные авто-исправления для конкретной строки.
+// Используется и карточкой проблемы, и контекстным меню (showQuickFixMenu).
+QList<QuickFixAction> CodeEditor::buildQuickFixesForLine(int line, const QString &message,
+                                                         QStringList *titles) const
+{
+    QList<QuickFixAction> fixes;
+
+    QString detectedMessage = message.toLower();
+    if (detectedMessage.isEmpty()) {
+        for (const auto &error : std::as_const(Neuro_programm::globalLspErrors)) {
+            if (error.line == line) {
+                detectedMessage = error.message.toLower();
+                break;
+            }
+        }
+    }
+
+    const int docBlocks = this->document() ? this->document()->blockCount() : 0;
+    if (line < 0 || line >= docBlocks) return fixes;
+
+    const QString lineText = this->document()->findBlockByNumber(line).text().trimmed();
+
+    // СЛУЧАЙ А: неиспользуемый импорт
+    if (lineText.startsWith("import ") || lineText.startsWith("from ")
+        || detectedMessage.contains("unused") || detectedMessage.contains("imported but")
+        || detectedMessage.contains("не используется") || detectedMessage.contains("импортирован")) {
+        QString moduleName = lineText.split(' ').last().remove(';').trimmed();
+        if (moduleName.isEmpty() || moduleName.length() > 20) {
+            moduleName = tr("библиотеки");
+        }
+
+        QuickFixAction fix;
+        fix.title = tr("Удалить неиспользуемый импорт [%1]").arg(moduleName);
+        fix.newText = QString();
+        fix.startLine = line;
+        fix.endLine = line;
+        fixes.append(fix);
+    }
+    // СЛУЧАЙ Б: синтаксический мусор в строке
+    else {
+        QuickFixAction fix;
+        fix.title = tr("Очистить строку от синтаксического мусора");
+        fix.newText = QString();
+        fix.startLine = line;
+        fix.endLine = line;
+        fixes.append(fix);
+    }
+
+    if (titles) {
+        titles->clear();
+        for (const auto &fix : fixes) {
+            titles->append(fix.title);
+        }
+    }
+    return fixes;
+}
+
+void CodeEditor::applyQuickFix(const QuickFixAction &fix)
+{
+    QTextCursor editCursor = this->textCursor();
+
+    // Наш кастомный С++ фикс удаления строки
+    if (fix.newText.isEmpty()) {
+        QString linePrefix = QStringLiteral("💡");
+        Q_UNUSED(linePrefix);
+
+        editCursor.movePosition(QTextCursor::StartOfBlock);
+        editCursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        editCursor.beginEditBlock();
+        editCursor.removeSelectedText();
+        editCursor.deleteChar(); // Схлопываем пустую строку
+        editCursor.endEditBlock();
+        return;
+    }
+
+    // Серверный WorkspaceEdit
+    QTextDocument *doc = this->document();
+    QTextCursor lspCursor(doc);
+    QTextBlock startBlock = doc->findBlockByLineNumber(fix.startLine);
+    int startPos = startBlock.position() + fix.startChar;
+    lspCursor.setPosition(startPos);
+
+    QTextBlock endBlock = doc->findBlockByLineNumber(fix.endLine);
+    int endPos = endBlock.position() + fix.endChar;
+    lspCursor.setPosition(endPos, QTextCursor::KeepAnchor);
+
+    lspCursor.beginEditBlock();
+    lspCursor.insertText(fix.newText);
+    lspCursor.endEditBlock();
+}
+
+void CodeEditor::applyAllQuickFixes()
+{
+    // Проходим по строкам снизу вверх, чтобы удаление строк не сбивало индексы
+    QList<int> lines;
+    for (const auto &error : std::as_const(Neuro_programm::globalLspErrors)) {
+        if (!lines.contains(error.line)) lines.append(error.line);
+    }
+    std::sort(lines.begin(), lines.end(), std::greater<int>());
+
+    for (int line : std::as_const(lines)) {
+        QString msg;
+        for (const auto &error : std::as_const(Neuro_programm::globalLspErrors)) {
+            if (error.line == line) { msg = error.message; break; }
+        }
+        const QList<QuickFixAction> fixes = buildQuickFixesForLine(line, msg);
+        if (fixes.isEmpty()) continue;
+
+        QTextBlock block = this->document()->findBlockByNumber(line);
+        if (!block.isValid()) continue;
+
+        // Импорт удаляем целиком, синтаксический мусор чистим, только если строка непустая
+        const QString lineText = block.text().trimmed();
+        if (lineText.isEmpty()) continue;
+
+        QTextCursor cur(block);
+        this->setTextCursor(cur);
+        applyQuickFix(fixes.first());
     }
 }
 
@@ -3992,7 +4438,11 @@ void CodeEditor::setAllLspDiagnostics(const QJsonArray &diagnosticsArray)
             DiagnosticIssue issue;
             issue.line = startLine;
             issue.column = startChar;
+            issue.endLine = endLine;
+            issue.endColumn = endChar;
             issue.message = message;
+            issue.code = code;
+            issue.severity = severity;
             issue.isError = (severity == 1);
             overlayIssues.push_back(issue);
 

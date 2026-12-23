@@ -165,6 +165,7 @@ add_executable(pytorch-studio ${PROJECT_SOURCES}
     src/statuscomboboxdelegate.h src/statuscomboboxdelegate.cpp
     src/projectindicatorsproxymodel.h src/projectindicatorsproxymodel.cpp
     src/erroroverlaywidget.h src/erroroverlaywidget.cpp
+    src/diagnosticcardwidget.h src/diagnosticcardwidget.cpp
     src/types.h
     src/run_modes.h
     src/mysplashscreen.h src/mysplashscreen.cpp
