@@ -25,6 +25,8 @@
 #include <QMouseEvent>
 #include <QSortFilterProxyModel>
 #include <QDesktopServices>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QUrl>
 
 all_spisok_progects_panel::all_spisok_progects_panel(QWidget *parent)
@@ -588,7 +590,16 @@ QWidget* all_spisok_progects_panel::parseWidget(const QJsonObject& widgetObj) {
 
     if (widget) {
         widget->setObjectName(widgetName);
-        if (widgetObj.contains("min_width")) widget->setMinimumWidth(widgetObj["min_width"].toInt());
+        if (widgetObj.contains("min_width")) {
+            // Ограничиваем запрошенный минимум ширины доступной областью экрана:
+            // иначе sum(min_width) из JSON распирает главное окно шире монитора.
+            int minW = widgetObj["min_width"].toInt();
+            if (QScreen *scr = QGuiApplication::primaryScreen()) {
+                const int availW = scr->availableGeometry().width();
+                if (availW > 0) minW = qMin(minW, qMax(0, availW / 3));
+            }
+            widget->setMinimumWidth(minW);
+        }
         if (widgetObj.contains("max_width")) widget->setMaximumWidth(widgetObj["max_width"].toInt());
         if (widgetObj.contains("min_height")) widget->setMinimumHeight(widgetObj["min_height"].toInt());
 

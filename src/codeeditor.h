@@ -267,6 +267,7 @@ private:
     QWidget *m_foldingAreas;
     MinimapArea *minimapArea;
     bool m_minimapEnabled = true;          // Пользовательский/режимный флаг видимости миникарты
+    bool m_gutterUpdatePending = false;    // Отложенное обновление ширины жёлоба номеров строк
     static QColor s_indentGuideColor;      // Единый цвет всех проводов отступов
     void paintIndentGuides(QPainter *painter, const QRect &clip);
     int bottomOfLastVisibleBlock(const QTextBlock &from, const QRect &clip);

@@ -6,7 +6,7 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>1622</width>
+    <width>1366</width>
     <height>657</height>
    </rect>
   </property>
@@ -237,7 +237,7 @@ QPushButton:disabled {
      <widget class="QWidget" name="rightDebugPanel" native="true">
       <property name="minimumSize">
        <size>
-        <width>350</width>
+        <width>0</width>
         <height>0</height>
        </size>
       </property>
@@ -527,7 +527,7 @@ QTextEdit#inputChatText:focus {
       <widget class="QWidget" name="widgetRightCharts" native="true">
        <property name="minimumSize">
         <size>
-         <width>350</width>
+         <width>0</width>
          <height>0</height>
         </size>
        </property>
@@ -654,7 +654,7 @@ QListWidget#quickActionsList::item:selected {
   <widget class="QDockWidget" name="leftDockWidget">
    <property name="minimumSize">
     <size>
-     <width>300</width>
+     <width>0</width>
      <height>241</height>
     </size>
    </property>

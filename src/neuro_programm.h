@@ -72,6 +72,12 @@ public:
     class AI_panel *aiPanel = nullptr;
 
     void sync();
+    // Показывает окно и надёжно разворачивает его на весь экран.
+    // В отличие от прямого showMaximized() в main(), этот метод сначала даёт
+    // композитору (Wayland/KWin) сообщить актуальную геометрию экрана, и только
+    // затем разворачивает окно — это исключает стартовый «разъезд» окна шире
+    // монитора и чёрную полосу справа.
+    void showMaximizedOnScreen();
     void setIDEInStartMode(bool isStartMode);
     void open_project(const QString &path = "");
     void forceOpenConsoleWithError(const QString &errorMessage);
@@ -156,6 +162,9 @@ protected:
     // Защита от рекурсии при подрезке геометрии окна в resizeEvent()
     bool m_clampingGeometry = false;
     bool m_paddingDeferred = false;
+    // true, пока окно находится в переходном состоянии (maximize/normal/fullscreen):
+    // в этот период запрещено менять геометрию top-level окна (даёт рекавери-флаттер KWin).
+    bool m_geometryTransition = false;
     void closeEvent(QCloseEvent *event) override;
     void changeEvent(QEvent *event) override;
     bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
@@ -499,6 +508,9 @@ private:
     void clearHighlighterErrors(const QString &filePath);
     void resetFileControlsToDefault();
     void setupStatusBarWidgets();
+    // Единая защита от «разъезда» окна шире экрана: адаптирует все жёстко
+    // зафиксированные ширины/высоты дочерних панелей под availableGeometry().
+    void applyScreenWidthGuard();
     void sendLspNotification(const QString &method, const QJsonObject &params);
     void executeCurrentMode(bool checked = false);
     void updateLaunchButtonVisual(const QString &mode);

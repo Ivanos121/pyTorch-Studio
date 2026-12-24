@@ -584,12 +584,23 @@ CodeEditor::~CodeEditor()
 
 int CodeEditor::lineNumberAreaWidth()
 {
-    int digits = 1;
+    // Ширина жёлоба номеров строк НЕ должна зависеть от текущего количества блоков:
+    // иначе при открытии файла она растёт, minimumSizeHint редактора увеличивается,
+    // и Qt начинает распирать главное окно шире экрана (правый край уезжает, справа
+    // появляется полоса рабочего стола). Считаем место стабильно — под 4-значные
+    // номера строк, что покрывает подавляющее большинство файлов.
+    constexpr int kReservedDigits = 4;
+    int digits = kReservedDigits;
+
+    // Если файл реально длиннее — расширяемся (только в большую сторону), но
+    // не более чем под 6 цифр, чтобы не ломать раскладку окна.
     int max = qMax(1, blockCount());
+    int actualDigits = 1;
     while (max >= 10) {
         max /= 10;
-        ++digits;
+        ++actualDigits;
     }
+    digits = qBound(kReservedDigits, actualDigits, 6);
 
     // Ширина для цифр
     int space = 10 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits;
@@ -601,13 +612,16 @@ int CodeEditor::lineNumberAreaWidth()
 }
 
 void CodeEditor::updateLineNumberAreaWidth(int /* newBlockCount */) {
-    // Левый отступ вьюпорта ДОЛЖЕН быть строго равен полной ширине левой панели:
-    int leftMargin = lineNumberAreaWidth();
-
-    // Если есть правая миникарта:
-    int rightMargin = 0; // или minimapWidth()
-
-    setViewportMargins(lineNumberAreaWidth() + 25, 0, 0, 0);
+    // Левый отступ вьюпорта ДОЛЖЕН быть строго равен полной ширине левой панели.
+    // setViewportMargins пересоздаёт значение минимального размера виджета, поэтому
+    // вызов в критическом пути resize главного окна провоцирует «разъезд» окна.
+    // Откладываем на следующий цикл событий с защитой от повторной постановки.
+    if (m_gutterUpdatePending) return;
+    m_gutterUpdatePending = true;
+    QTimer::singleShot(0, this, [this]() {
+        m_gutterUpdatePending = false;
+        setViewportMargins(lineNumberAreaWidth() + 25, 0, 0, 0);
+    });
 }
 
 void CodeEditor::updateLineNumberArea(const QRect &rect, int dy) {

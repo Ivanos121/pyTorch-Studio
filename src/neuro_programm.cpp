@@ -2461,12 +2461,15 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     // neuro_programm.cpp -> Внутри конструктора, где настраиваются комбобоксы
     if (ui->comboDevice) {
-        // 1. НАМЕРТВО ФИКСИРУЕМ ШИРИНУ НА ЭКРАНЕ (например, 220 пикселей)
-        ui->comboDevice->setFixedWidth(220);
+        // 1. Ограничиваем ширину в разумных пределах (БЕЗ setFixedWidth: жёсткая
+        //    ширина не даёт строке сжиматься и вносит вклад в «выезд» окна за экран).
+        ui->comboDevice->setMinimumWidth(120);
+        ui->comboDevice->setMaximumWidth(220);
 
         // 2. Ограничиваем ширину выпадающего списка (View), чтобы он не разъезжался от длинных имен функций
         if (ui->comboDevice->view()) {
-            ui->comboDevice->view()->setFixedWidth(220);
+            ui->comboDevice->view()->setMinimumWidth(120);
+            ui->comboDevice->view()->setMaximumWidth(220);
         }
 
         // 3. Задаем режим эллайдинга (троеточия), если имя функции слишком длинное
@@ -3367,8 +3370,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // =========================================================================
     if (ui->leftDockWidget)
     {
-        // 1. Сбрасываем минимальные лимиты высоты из Designer
-        ui->leftDockWidget->setMinimumSize(QSize(300, 0));
+        // 1. Сбрасываем минимальные лимиты высоты из Designer.
+        // Ширина НЕ фиксируется жёстко в 300px: applyScreenWidthGuard() подгоняет её
+        // под availableGeometry(), чтобы сумма панелей никогда не превышала ширину экрана.
+        ui->leftDockWidget->setMinimumSize(QSize(0, 0));
         ui->leftDockWidget->setMaximumSize(QSize(300, 524287));
 
         // 2. Убираем встроенную плашку заголовка QDockWidget
@@ -6788,14 +6793,23 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     createMenus();
     resetFileControlsToDefault();
     setupStatusBarWidgets();
-    this->showMaximized();
+    // НЕ разворачиваем окно здесь: вызов showMaximized() внутри конструктора
+    // разворачивает окно до того, как Qt/KWin согласовали реальную геометрию
+    // экрана. В результате окно на мгновение получает неверный размер (шире
+    // монитора), а затем KWin его осаживает — окно «сжимается» влево и справа
+    // появляется «чёрная полоса». Разворот выполняет main.cpp через
+    // showMaximizedOnScreen() уже после построения окна и показа.  
 
-    connect(this->windowHandle(), &QWindow::heightChanged, this, [](int arg){
-        qWarning() << "!!! ВЫСОТА ОКНА ИЗМЕНИЛАСЬ НА:" << arg;
-    });
-    connect(this->windowHandle(), &QWindow::yChanged, this, [](int arg){
-        qWarning() << "!!! ОКНО СДВИНУЛОСЬ ПО Y НА:" << arg;
-    });
+    // Отладочные трекеры геометрии вешаем только когда окно получит windowHandle()
+    // (до первого show() он равен nullptr — connect с nullptr даёт предупреждение).
+    if (QWindow *wh = this->windowHandle()) {
+        connect(wh, &QWindow::heightChanged, this, [](int arg){
+            qWarning() << "!!! ВЫСОТА ОКНА ИЗМЕНИЛАСЬ НА:" << arg;
+        });
+        connect(wh, &QWindow::yChanged, this, [](int arg){
+            qWarning() << "!!! ОКНО СДВИНУЛОСЬ ПО Y НА:" << arg;
+        });
+    }
 
     connect(m_statusErrorBtn, &QPushButton::clicked, this, [this]() {
         if (!panelOther || !mainVerticalSplitter) return;
@@ -7769,13 +7783,13 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         int newPageIndex = ui->centralStackedWidget->addWidget(newPage);
         ui->centralStackedWidget->setCurrentIndex(newPageIndex);
 
-        // Снимаем жесткие ограничения по высоте, чтобы окно не центрировалось с зазорами
-        this->setMaximumHeight(QWIDGETSIZE_MAX);
-
-        // Насильно привязываем окно к полезной области экрана через нативный Maximized
-        if (!this->isMaximized()) {
-            this->showMaximized();
-        }
+        // Окно уже развёрнуто из main.cpp/showMaximized(). Повторный showMaximized()
+        // посреди стартовой инициализации заставляет KWin заново применять максимум
+        // и даёт видимый флаттер: окно «сжимается» влево, справа появляется полоса
+        // рабочего стола. Поэтому здесь геометрию/состояние окна не трогаем.
+        // Сброс максимальной высоты (setMaximumHeight(QWIDGETSIZE_MAX)) также убран:
+        // он ломал нативный максимум и приводил к «подпрыгиванию» окна.
+        this->applyScreenWidthGuard();
 
     // 5. Регистрируем в комбобоксе СТРОГО БЕЗ ЗВЁЗДОЧКИ
     if (ui->fileComboBox) {
@@ -10423,6 +10437,9 @@ bool Neuro_programm::eventFilter(QObject *obj, QEvent *event)
             QPoint windowLocalPos = this->mapFromGlobal(QCursor::pos());
             if (windowLocalPos.y() >= 0 && windowLocalPos.y() <= 100)
             {
+                // Не трогаем состояние окна, пока идёт переход maximize/normal:
+                // именно такие вмешательства дают «сжатие влево» и полосу справа.
+                if (m_geometryTransition) { event->accept(); return true; }
                 if (this->isMaximized()) {
                     this->showNormal();   // Сжимаем обратно в оконный режим
                 } else {
@@ -11517,6 +11534,10 @@ void Neuro_programm::showEvent(QShowEvent *event) {
     // Просто вызываем нашу новую светлую палитру
     applyThemeColors(false);
 
+    // Прижимаем жёсткие лимиты дочерних панелей к доступной области экрана:
+    // это исключает расширение окна шире монитора и «чёрную» полосу справа.
+    this->applyScreenWidthGuard();
+
     // Заставляем Qt гарантированно обновить интерфейс на экране
     this->update();
 
@@ -11784,7 +11805,20 @@ void Neuro_programm::resizeEvent(QResizeEvent *event)
     // чтобы комбобокс оставался выровненным по левому краю treeView.
     this->updateWidget3Padding();
 
+    // КРИТИЧЕСКИ ВАЖНО: пока окно максимизировано (или находится в переходном
+    // состоянии maximize/normal/fullscreen), ЛЮБОЙ setGeometry()/move() ломает
+    // нативный максимум KWin: окно частично «снимается» с максимума, уезжает
+    // влево, а справа появляется чёрная полоса рабочего стола. Поэтому геометрию
+    // top-level окна в этих состояниях мы не трогаем вообще.
     if (m_clampingGeometry) return; // защита от рекурсии через setGeometry()
+
+    // Адаптируем жёсткие лимиты дочерних панелей под экран (без изменения
+    // геометрии самого окна) — это предотвращает растягивание окна по ширине.
+    this->applyScreenWidthGuard();
+
+    if (m_geometryTransition) return;
+    if (this->isMaximized() || this->isFullScreen()) return;
+    if (this->windowState() != Qt::WindowNoState) return;
 
     if (QScreen *screen = (this->windowHandle() ? this->windowHandle()->screen()
                                                 : QGuiApplication::primaryScreen())) {
@@ -11792,26 +11826,128 @@ void Neuro_programm::resizeEvent(QResizeEvent *event)
         QRect frame = this->frameGeometry();
         bool needsFix = false;
 
+        // Только «сжатие» — никакого принудительного переноса края (moveRight),
+        // который физически сдвигает окно и обнажает рабочий стол справа.
         if (frame.width() > avail.width()) {
             frame.setWidth(avail.width());
-            needsFix = true;
-        }
-        if (frame.right() > avail.right()) {
-            frame.moveRight(avail.right());
             needsFix = true;
         }
         if (frame.left() < avail.left()) {
             frame.moveLeft(avail.left());
             needsFix = true;
         }
+        if (frame.left() + frame.width() > avail.right() + 1) {
+            frame.setWidth(qMax(1, avail.right() - frame.left() + 1));
+            needsFix = true;
+        }
 
-        if (needsFix && !this->isMaximized() && !this->isFullScreen()) {
+        if (needsFix) {
             m_clampingGeometry = true;
             this->setGeometry(frame);
             m_clampingGeometry = false;
         }
     }
 }
+
+void Neuro_programm::showMaximizedOnScreen()
+{
+    // Надёжный разворот на весь экран без стартового «разъезда».
+    //
+    // Проблема: прямой showMaximized() до того, как Wayland-композитор (KWin)
+    // сообщил Qt актуальную геометрию output'а, заставляет окно на мгновение
+    // получить неверный размер (например, 1622x704 при экране 1366x768). Затем
+    // KWin осаживает окно до реального размера — окно «сжимается» влево, справа
+    // обнажается рабочий стол (визуально — чёрная полоса ~4 см).
+    //
+    // Поэтому сначала показываем окно в обычном виде. После того как композитор
+    // выдаст реальную геометрию (окно уже привязано к QScreen с корректным
+    // availableGeometry), только тогда разворачиваем. Повторная проверка через
+    // два цикла событий покрывает случай, когда QScreen стал доступен не сразу.
+    this->show();
+
+    auto maximizeIfScreenKnown = [this]() {
+        QScreen *screen = this->windowHandle() ? this->windowHandle()->screen()
+                                               : QGuiApplication::primaryScreen();
+        if (!screen || screen->availableGeometry().width() <= 0) {
+            // QScreen ещё не готов — повторим разворот на следующем цикле.
+            QTimer::singleShot(50, this, [this]() { this->showMaximizedOnScreen(); });
+            return;
+        }
+
+        // Разворачиваем на весь доступный экран. m_geometryTransition временно
+        // запрещает resizeEvent() «поправлять» геометрию, пока KWin применяет
+        // максимум.
+        m_geometryTransition = true;
+        this->showMaximized();
+        QTimer::singleShot(0, this, [this]() {
+            m_geometryTransition = false;
+            this->applyScreenWidthGuard();
+            this->update();
+        });
+    };
+
+    // Один цикл событий гарантирует, что окно уже создало windowHandle() и
+    // композитор прислал свой первый configure-размер экрана.
+    QTimer::singleShot(0, this, maximizeIfScreenKnown);
+}
+
+void Neuro_programm::applyScreenWidthGuard()
+{
+    // панелей к доступной области экрана. Вызывается из resizeEvent/changeEvent
+    // и один раз при показе окна.
+    QScreen *screen = this->windowHandle() ? this->windowHandle()->screen()
+                                           : QGuiApplication::primaryScreen();
+    if (!screen) return;
+
+    const int availW = screen->availableGeometry().width();
+    if (availW <= 0) return;
+
+    // Левая панель навигации (сайдбар): сейчас fixedWidth(69) без минимума.
+    if (QWidget *sidebar = this->findChild<QWidget *>(QStringLiteral("leftSideBarContainer"))) {
+        sidebar->setMinimumWidth(qMin(61, availW / 10));
+        sidebar->setMaximumWidth(69);
+    }
+
+    // Левая панель-док: 300px в .ui и в конструкторе. Не даём ей занимать
+    // больше четверти экрана, иначе сумма панелей превысит ширину экрана.
+    if (ui->leftDockWidget) {
+        const int dockMax = qMax(160, qMin(300, availW / 4));
+        ui->leftDockWidget->setMinimumWidth(qMin(160, dockMax));
+        ui->leftDockWidget->setMaximumWidth(dockMax);
+    }
+
+    // Правая панель графиков: 350px в .ui.
+    if (ui->widgetRightCharts) {
+        const int chartsMax = qMax(160, qMin(350, availW / 3));
+        ui->widgetRightCharts->setMinimumWidth(0);
+        ui->widgetRightCharts->setMaximumWidth(chartsMax);
+    }
+
+    // Панель отладки справа: 350px в .ui, при скрытии не должна держать минимум.
+    if (ui->rightDebugPanel) {
+        if (!ui->rightDebugPanel->isVisible()) {
+            ui->rightDebugPanel->setMinimumWidth(0);
+        } else {
+            ui->rightDebugPanel->setMinimumWidth(qMin(350, availW / 3));
+        }
+    }
+
+    // Комбобоксы верхней строки: 220/180 px. Разрешаем сжиматься в узком окне.
+    if (ui->comboDevice) {
+        ui->comboDevice->setMinimumWidth(qMin(120, availW / 6));
+        ui->comboDevice->setMaximumWidth(qMax(120, qMin(220, availW / 4)));
+    }
+    if (ui->fileComboBox) {
+        ui->fileComboBox->setMinimumWidth(qMin(120, availW / 6));
+        ui->fileComboBox->setMaximumWidth(qMax(120, qMin(280, availW / 3)));
+    }
+
+    // Центральная рабочая область и стек не должны требовать минимум больше экрана.
+    if (ui->centralStackedWidget) {
+        ui->centralStackedWidget->setMinimumWidth(qMin(ui->centralStackedWidget->minimumWidth(), availW / 4));
+    }
+}
+
 
 void Neuro_programm::triggerEditAction()
 {
@@ -13021,6 +13157,14 @@ void Neuro_programm::changeEvent(QEvent *event)
 
     // Если окно развернули, свернули или вернули в оконный режим
     if (event->type() == QEvent::WindowStateChange) {
+        // Пока KWin/компоситор не закончит переход maximize/normal/fullscreen,
+        // запрещаем любые изменения геометрии окна в resizeEvent().
+        m_geometryTransition = true;
+        QTimer::singleShot(0, this, [this]() {
+            m_geometryTransition = false;
+            this->applyScreenWidthGuard();
+        });
+
         // Принудительно заставляем Qt перерисовать QPainter рамку
         this->update();
     }

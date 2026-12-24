@@ -394,7 +394,7 @@ int main(int argc, char *argv[])
     Neuro_programm w(startupPath);
 
     updateSplashMessage("Отрисовка главного окна приложения...  \n ");
-    w.showMaximized();
+    w.showMaximizedOnScreen();
 
     // Плавный финиш заставки: она закроется ровно в тот момент, когда окно w полностью отрисуется
     splash->finish(&w);
