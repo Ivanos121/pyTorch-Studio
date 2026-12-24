@@ -104,6 +104,8 @@ private:
     QStandardItem *gitLogCommitItemByHash(const QString &hash) const;
 
     void refreshFsRoot();
+    // Раскрывает все предки до absPath и прокручивает к нему (режим «Файловая система»)
+    void revealPathInFs(const QString &absPath);
     void resetView();
 
     QTreeView *m_view = nullptr;

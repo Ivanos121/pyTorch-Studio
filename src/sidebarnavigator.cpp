@@ -577,15 +577,59 @@ void SidebarNavigator::refreshFsRoot()
         m_fsModel = new QFileSystemModel(this);
         m_fsModel->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot);
         m_fsModel->setReadOnly(true);
+        // Когда директория корня дочитана — гарантированно ставим её rootIndex и
+        // раскрываем путь до каталога проекта и каталога программы, чтобы оба были
+        // сразу видны в «полноценной» файловой системе.
+        connect(m_fsModel, &QFileSystemModel::directoryLoaded, this, [this](const QString &path) {
+            if (!m_view || !m_fsModel) return;
+            if (m_mode != SidebarMode::FileSystem) return;
+            const QString loaded = QDir::cleanPath(path);
+            const QString rootClean = QDir::cleanPath(m_fsRoot);
+            const QString projClean = QDir::cleanPath(m_projectRoot);
+            // Корень ФС дочитан — ставим rootIndex.
+            if (loaded == rootClean) {
+                const QModelIndex idx = m_fsModel->index(m_fsRoot);
+                if (idx.isValid()) {
+                    m_view->setRootIndex(idx);
+                }
+            }
+            // Любая директория на пути к каталогу проекта дочитана — раскрываем путь,
+            // чтобы каталог проекта гарантированно оказался виден (модель асинхронна).
+            if (!projClean.isEmpty() &&
+                (projClean == loaded || projClean.startsWith(loaded + QLatin1Char('/')))) {
+                revealPathInFs(m_projectRoot);
+            }
+        });
     }
+
+    // «Файловая система» показывает всю файловую систему целиком (от корня «/»),
+    // а не только каталог проекта или программы. Это позволяет видеть в дереве
+    // и каталог программы, и каталог проекта одновременно.
+    m_fsRoot = QDir::rootPath();
     if (m_fsRoot.isEmpty()) {
-        QSettings s(QStringLiteral("PyTorchStudio"), QStringLiteral("IDE"));
-        m_fsRoot = s.value(QString::fromLatin1(kFsRootKey), QDir::homePath()).toString();
-        if (m_fsRoot.isEmpty() || !QDir(m_fsRoot).exists()) {
-            m_fsRoot = QDir::homePath();
-        }
+        m_fsRoot = QLatin1String("/");
     }
     m_fsModel->setRootPath(m_fsRoot);
+}
+
+void SidebarNavigator::revealPathInFs(const QString &absPath)
+{
+    if (!m_view || !m_fsModel) return;
+    if (absPath.trimmed().isEmpty()) return;
+    const QString clean = QDir::cleanPath(absPath);
+    if (!QDir(clean).exists()) return;
+
+    // Раскрываем все предки до целевого каталога (внутри текущего корня ФС).
+    QModelIndex idx = m_fsModel->index(clean);
+    if (!idx.isValid()) return;
+
+    QModelIndex cur = idx;
+    while (cur.isValid()) {
+        m_view->expand(cur);
+        if (cur == m_view->rootIndex()) break;
+        cur = cur.parent();
+    }
+    m_view->scrollTo(idx, QAbstractItemView::PositionAtCenter);
 }
 
 void SidebarNavigator::buildFileSystemView(bool /*restoreState*/)
@@ -602,6 +646,10 @@ void SidebarNavigator::buildFileSystemView(bool /*restoreState*/)
     // Скрываем служебные колонки
     for (int c = 1; c < m_fsModel->columnCount(); ++c) m_view->setColumnHidden(c, true);
     captureCurrentState();
+
+    // Гарантируем видимость каталога проекта в полной файловой системе.
+    // (Если модель уже дочитала корень — directoryLoaded повторно не сработает.)
+    revealPathInFs(m_projectRoot);
 }
 
 void SidebarNavigator::buildChangesView()
