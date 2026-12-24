@@ -697,7 +697,11 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
 
     updateOverlayPosition();
     int lineNumWidth = lineNumberAreaWidth();
-    int foldWidth = foldingAreaWidth();
+    // Ширина серой зоны фолдинга расширена до полного остатка левого отступа
+    // (setViewportMargins резервирует lineNumberAreaWidth() + 25), чтобы правый
+    // край m_foldingArea совпал с реальной границей «панель номеров ↔ код».
+    const int gutterLeftOffset = lineNumberAreaWidth() + 25;
+    int foldWidth = qMax(foldingAreaWidth(), gutterLeftOffset - lineNumWidth);
     const int mWidth = MINIMAP_WIDTH; // Ширина миникарты
 
     // 2. Позиционируем левые панели
@@ -763,6 +767,13 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent *event)
     // 1. ЖЕСТКОЕ ОКРАШИВАНИЕ: Заливаем панель номеров в эталонный серый цвет Breeze (#eff0f1)
     QColor sideBarBreezeColor(239, 240, 241);
     painter.fillRect(event->rect(), sideBarBreezeColor);
+
+    // 1.1. Тонкая линия по левому краю панели номеров строк.
+    //      Правую линию рисуем на правом краю зоны фолдинга (m_foldingArea),
+    //      т.к. «панель номеров» визуально включает и её.
+    const QColor gutterBorderColor(0xbc, 0xbe, 0xbf); // #bcbebf
+    painter.setPen(QPen(gutterBorderColor, 1));
+    painter.drawLine(0, 0, 0, lineNumberArea->height() - 1);              // левая линия
 
         QTextCursor cursor = this->textCursor();
         int currentActiveLine = cursor.blockNumber();
@@ -1575,6 +1586,13 @@ void CodeEditor::foldingAreaPaintEvent(QPaintEvent *event)
         block = block.next();
         blockTop = blockBottom;
         blockBottom = blockTop + (int) blockBoundingRect(block).height();
+    }
+
+    // Тонкая линия по правому краю серой зоны (граница панели номеров/фолдинга и кода).
+    painter.setPen(QPen(QColor(0xbc, 0xbe, 0xbf), 1)); // #bcbebf
+    const int rightX = m_foldingArea->width() - 1;
+    if (rightX >= 0) {
+        painter.drawLine(rightX, 0, rightX, m_foldingArea->height() - 1);
     }
 }
 

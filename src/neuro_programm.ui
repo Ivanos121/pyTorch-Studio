@@ -71,6 +71,25 @@
         <number>0</number>
        </property>
        <item>
+        <widget class="QComboBox" name="sidebarNavigatorCombo">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
+           <horstretch>0</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
+         <property name="minimumSize">
+          <size>
+           <width>120</width>
+           <height>0</height>
+          </size>
+         </property>
+         <property name="toolTip">
+          <string>Навигатор левой панели</string>
+         </property>
+        </widget>
+       </item>
+       <item>
         <widget class="QComboBox" name="fileComboBox">
          <property name="sizePolicy">
           <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
@@ -722,6 +741,16 @@ QListWidget#quickActionsList::item:selected {
               <number>0</number>
              </property>
              <item row="0" column="0">
+              <widget class="QLineEdit" name="sidebarFilterEdit">
+               <property name="visible">
+                <bool>false</bool>
+               </property>
+               <property name="placeholderText">
+                <string>Фильтр</string>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="0">
               <widget class="QTreeView" name="treeView"/>
              </item>
             </layout>

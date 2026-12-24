@@ -25,6 +25,10 @@
         <file>../Data/system_icons/edit-redo.svg</file>
         <file>../Data/system_icons/edit-undo.svg</file>
         <file>../Data/system_icons/file_close.svg</file>
+        <file>../Data/system_icons/chevron-down.svg</file>
+        <file>../Data/system_icons/chevron-up.svg</file>
+        <file>../Data/system_icons/chevron-down-light.svg</file>
+        <file>../Data/system_icons/chevron-up-light.svg</file>
         <file>../Data/system_icons/folder.svg</file>
         <file>../Data/system_icons/go-next.svg</file>
         <file>../Data/system_icons/go-previous.svg</file>

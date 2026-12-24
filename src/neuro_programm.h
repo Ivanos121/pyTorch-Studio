@@ -17,6 +17,7 @@
 #include "debugmanager.h"
 #include "projectmanager.h"
 #include "documentmanager.h"
+#include "sidebarnavigator.h"
 #include "prog_stm.h"
 #include "variablestablehandler.h"
 #include "savedata.h"
@@ -154,6 +155,7 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
     // Защита от рекурсии при подрезке геометрии окна в resizeEvent()
     bool m_clampingGeometry = false;
+    bool m_paddingDeferred = false;
     void closeEvent(QCloseEvent *event) override;
     void changeEvent(QEvent *event) override;
     bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
@@ -349,6 +351,10 @@ private:
     Search *search;
     QFileSystemModel *projectModel = nullptr;
     ProjectRootProxyModel *projectProxyModel = nullptr;
+    SidebarNavigator *m_sidebarNavigator = nullptr;
+    void setupSidebarNavigator();
+    void onProjectContextChanged(const QString &root);
+    void activateDocument(const QString &key);
     QSplitter   *mainVerticalSplitter;
     QPushButton *btnTerminal;
     QPushButton *btnSearch;
@@ -393,6 +399,9 @@ private:
     bool m_isDragging = false;
     class QSpacerItem *leftPaddingSpacer = nullptr;
     void updateWidget3Padding();
+    void alignWidget3RowHeights();
+    void updateWorkspaceSeparator();
+    void adjustComboPopupWidth(QComboBox *combo);
     QString currentFilePath;
     QTimer *monitorTimer;
     QProcess *debuggedScriptProcess;

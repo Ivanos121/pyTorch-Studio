@@ -72,10 +72,18 @@ set(PROJECT_SOURCES
     src/mlopsartifactloader.h
     src/statuscomboboxdelegate.cpp
     src/statuscomboboxdelegate.h
+    src/gitlogdelegate.cpp
+    src/gitlogdelegate.h
+    src/gitbranchdelegate.cpp
+    src/gitbranchdelegate.h
 
     # Менеджеры данных, процессов и ИИ
     src/projectmanager.cpp
     src/projectmanager.h
+    src/gitmanager.cpp
+    src/gitmanager.h
+    src/sidebarnavigator.cpp
+    src/sidebarnavigator.h
     src/configmanager.cpp
     src/configmanager.h
     src/preferencesdialog.cpp
