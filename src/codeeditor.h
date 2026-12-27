@@ -117,7 +117,17 @@ public:
     void registerCompletionWidgets(QWidget* popup, QListWidget* list);
     int getHorizontalOffset() const { return static_cast<int>(contentOffset().x()); }
     int getVerticalOffset() const { return static_cast<int>(contentOffset().y()); }
-    int foldingAreaWidth() { return 16; }
+    int foldingAreaWidth() { return kFoldZoneWidth; }
+
+    // Ширина зоны квадратов сворачивания (фолдинга). Фиксирована и НЕ зависит от
+    // зазора до кода: иначе квадрат «уезжает» от номеров строк. Квадрат 12 px
+    // стоит по центру зоны — по 5 px просвета слева (до цифр) и справа (до линии).
+    static constexpr int kFoldZoneWidth = 22;
+
+    // Зазор между правым краем жёлоба (номера строк + зона фолдинга) и первой
+    // колонкой кода. Резерв вьюпорта = lineNumberAreaWidth() + kTextLeftGutter.
+    // Подобран так, чтобы провод отступа не сливался с линией-разделителем жёлоба.
+    static constexpr int kTextLeftGutter = 34;
 
     // Ширина миникарты и её управление видимостью.
     // В однопанельном режиме миникарта стоит слева от вертикального скроллбара,
@@ -166,6 +176,8 @@ public:
     void setLspDiagnostics(const QList<QTextEdit::ExtraSelection> &diags);
     void setSearchSelections(const QList<QTextEdit::ExtraSelection> &selections);
     void setDebuggerSelections(const QList<QTextEdit::ExtraSelection> &selections);
+    // Слой подсветки diff панелей сплит-режима (добавлено/удалено/изменено).
+    void setDiffSelections(const QList<QTextEdit::ExtraSelection> &selections);
 
     // Центральный метод сборки и отрисовки всех слоев
     void updateExtraSelections();
@@ -258,6 +270,7 @@ private:
     QList<QTextEdit::ExtraSelection> m_searchSelections;        // Результаты поиска (Ctrl+F)
     QList<QTextEdit::ExtraSelection> m_debugSelections;         // Точки останова / текущая строка отладки
     QList<QTextEdit::ExtraSelection> m_bracketSelections;       // Подсветка парных скобок () [] {}
+    QList<QTextEdit::ExtraSelection> m_diffSelections;          // Diff панелей сплита (add/remove/change)
 
     // Вспомогательный метод расчета скобок
     void calculateBracketMatches();

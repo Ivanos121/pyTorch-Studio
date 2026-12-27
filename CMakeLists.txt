@@ -30,6 +30,8 @@ set(PROJECT_SOURCES
     src/main.cpp
     src/codeeditor.cpp
     src/codeeditor.h
+    src/textdiff.cpp
+    src/textdiff.h
     src/neuro_programm.cpp
     src/neuro_programm.h
     src/about_program.cpp

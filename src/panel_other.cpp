@@ -6,6 +6,7 @@
 
 #include <QTextBlock>
 #include <QDir>
+#include <QFontInfo>
 #include <QRegularExpression>
 #include <QTextCursor>
 #include <QStyleFactory>
@@ -40,6 +41,22 @@ panel_other::panel_other(QWidget *parent) :
         ui->stackedWidget->setCurrentIndex(0);
     }
 
+    // Убираем зазоры у сплиттера терминалов и у самой страницы терминала,
+    // чтобы тулбар-виджеты не «налезали» на терминалы и не было щелей.
+    if (ui->splitter) {
+        ui->splitter->setHandleWidth(2);
+        ui->splitter->setContentsMargins(0, 0, 0, 0);
+    }
+    if (auto *page = findChild<QWidget *>(QStringLiteral("page"))) {
+        if (auto *pageLay = qobject_cast<QVBoxLayout *>(page->layout())) {
+            pageLay->setContentsMargins(0, 0, 0, 0);
+        }
+    }
+
+    // Устанавливаем eventFilter на саму панель: при каждом Show будем
+    // заново выставлять локальный шрифт терминала (парт может пересоздать дисплей).
+    this->installEventFilter(this);
+
     QSettings settings(QDir::homePath() + "/.config/PyTorchStudio/EditorSettings.conf", QSettings::IniFormat);
 
     // Ищем фабрику плагина KonsolePart для KF6 (нужна только для левого терминала)
@@ -65,6 +82,52 @@ panel_other::panel_other(QWidget *parent) :
             m_terminalPart1->widget()->setMinimumSize(0, 0);
             lay1->addWidget(m_terminalPart1->widget());
             m_terminalPart1->widget()->show();
+
+            // Локальная (только для этого экземпляра) настройка шрифта терминала.
+            // Ничего не пишем в ~/.config и ~/.local — системные профили Konsole
+            // не изменяются.
+            //
+            // ВАЖНО:
+            //  * KonsolePart при инициализации шелла вызывает applyProfile(),
+            //    выставляя шрифт профиля уже ПОСЛЕ конструктора, поэтому шрифт
+            //    применяем к Konsole::TerminalDisplay многократно и при показе.
+            //  * Терминал — это сетка символов фиксированной ширины, поэтому
+            //    даже если в настройках редактора выбран ПРОПОРЦИОНАЛЬНЫЙ шрифт
+            //    (например «Adwaita Sans»), для терминала берём строго
+            //    моноширинный — иначе глифы «рвутся» в сетке.
+            int termFontSize = settings.value("Editor/FontSize", 10).toInt();
+            if (termFontSize <= 0) termFontSize = 10;
+
+            auto isMonospaced = [](const QString &family) {
+                QFont f(family);
+                f.setStyleHint(QFont::TypeWriter);
+                return QFontInfo(f).fixedPitch();
+            };
+            QStringList preferredFamilies;
+            const QString cfgFamily = settings.value("Editor/FontFamily").toString();
+            if (!cfgFamily.isEmpty() && isMonospaced(cfgFamily)) {
+                preferredFamilies << cfgFamily;
+            }
+            preferredFamilies << QStringLiteral("Liberation Mono")
+                              << QStringLiteral("DejaVu Sans Mono")
+                              << QStringLiteral("Monospace");
+            QString termFontFamily = QStringLiteral("Monospace");
+            for (const QString &fam : preferredFamilies) {
+                QFont f(fam);
+                f.setStyleHint(QFont::TypeWriter);
+                if (QFontInfo(f).fixedPitch()) { termFontFamily = fam; break; }
+            }
+
+            m_termFont = QFont(termFontFamily, termFontSize);
+            m_termFont.setStyleHint(QFont::TypeWriter, QFont::PreferAntialias);
+            m_termFont.setFixedPitch(true); // Обычный вес (не Bold) — избегаем «рваного» embolden
+
+            // Применяем сразу и несколько раз в течение ~2.5 с, чтобы перебить
+            // профиль, который парт накладывает после старта шелла.
+            applyTerminalFont();
+            for (int delay : {50, 200, 500, 1000, 2000, 2500}) {
+                QTimer::singleShot(delay, this, &panel_other::applyTerminalFont);
+            }
         }
     }
 
@@ -614,8 +677,57 @@ void panel_other::setCallStackData(const QList<StackFrame> &frames) {
     }
 }
 
+void panel_other::applyTerminalFont()
+{
+    if (!m_terminalPart1 || m_termFont.pointSize() <= 0) return;
+    QWidget *root = m_terminalPart1->widget();
+    if (!root) return;
+
+    QList<QWidget *> stack;
+    stack << root;
+    while (!stack.isEmpty()) {
+        QWidget *w = stack.takeLast();
+        if (QString::fromLatin1(w->metaObject()->className())
+                .contains(QStringLiteral("TerminalDisplay"), Qt::CaseInsensitive)) {
+            w->setFont(m_termFont);
+            // ПРИЧИНА «рваного» шрифта: глобальный QSS главного окна содержит
+            // `QWidget { font-family: 'Segoe UI', Arial, sans-serif; }`, который
+            // перебивает QWidget::setFont(). В итоге Konsole::TerminalDisplay
+            // рендерит ПРОПОРЦИОНАЛЬНЫМ шрифтом в моно-сетке → глифы «рвутся».
+            // Ставим QSS прямо на дисплей — он перебивает глобальный и задаёт
+            // строго моноширинный шрифт (локально, только для этого парта).
+            w->setStyleSheet(QStringLiteral(
+                "QWidget {"
+                "  font-family: '%1', 'DejaVu Sans Mono', monospace;"
+                "  font-size: %2pt;"
+                "}").arg(m_termFont.family()).arg(m_termFont.pointSize()));
+            // QWidget::setFont() НЕ пересчитывает сетку символов в TerminalDisplay
+            // (он не обрабатывает QEvent::FontChange), поэтому сетка остаётся от
+            // старого (пропорционального) шрифта. Принудительно дёргаем resizeEvent
+            // временным изменением размера на 1px — он вызовет updateImageSize()
+            // и перерисовку уже нашим моноширинным шрифтом.
+            const QSize sz = w->size();
+            if (sz.isValid()) {
+                w->resize(sz.width() + 1, sz.height());
+                w->resize(sz);
+            }
+        }
+        for (QObject *child : w->children()) {
+            if (auto *cw = qobject_cast<QWidget *>(child)) {
+                stack << cw;
+            }
+        }
+    }
+}
+
 bool panel_other::eventFilter(QObject *obj, QEvent *event)
 {
+    // При каждом показе панели заново выставляем локальный шрифт терминала:
+    // парт может пересоздать/перепрофилировать Konsole::TerminalDisplay.
+    if (obj == this && event->type() == QEvent::Show) {
+        QTimer::singleShot(0, this, &panel_other::applyTerminalFont);
+    }
+
     if (obj == m_replEdit && event->type() == QEvent::KeyPress) {
         QKeyEvent *keyEvent = static_cast<QKeyEvent*>(event);
         QTextCursor cursor = m_replEdit->textCursor();
@@ -924,6 +1036,7 @@ void panel_other::activateMode(DisplayMode mode, QSplitter *mainVerticalSplitter
     switch (mode) {
     case DebugMode:
         if (ui->problemsContainer) ui->problemsContainer->hide();
+        m_currentMode = DebugMode;
         if (ui->menuSwitcherStack) {
             ui->menuSwitcherStack->setFixedHeight(36);
             ui->menuSwitcherStack->setCurrentIndex(1);
@@ -937,8 +1050,11 @@ void panel_other::activateMode(DisplayMode mode, QSplitter *mainVerticalSplitter
         break;
 
     case TerminalMode:
-        this->setMaximumHeight(QWIDGETSIZE_MAX);
-        this->setMinimumHeight(160);
+        // Обычный режим: панель держит фиксированную высоту (по умолчанию 250 px),
+        // пользователь может тянуть ручку сплиттера в пределах 150..320 px.
+        this->setMinimumHeight(kTerminalMinHeight);
+        this->setMaximumHeight(kTerminalMaxHeight);
+        m_currentMode = TerminalMode;
         if (ui->problemsContainer) ui->problemsContainer->hide();
         if (ui->menuSwitcherStack) {
             ui->menuSwitcherStack->setFixedHeight(36);
@@ -949,6 +1065,9 @@ void panel_other::activateMode(DisplayMode mode, QSplitter *mainVerticalSplitter
 
     case TrainingMode:
         this->setMaximumHeight(QWIDGETSIZE_MAX);
+        m_currentMode = TrainingMode;
+        // TODO: разворот панели на всю рабочую область включается здесь
+        // (совместно с neuro_programm::openBottomPanel) после восстановления режима обучения.
         if (ui->problemsContainer) ui->problemsContainer->hide();
         if (ui->stackedWidget) ui->stackedWidget->setCurrentIndex(2);
         if (ui->btnViewLog) ui->btnViewLog->click();

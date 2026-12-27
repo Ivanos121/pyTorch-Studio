@@ -37,6 +37,7 @@
 #include "overviewscrollbar.h"
 
 #include <QFileSystemModel>
+#include <QFrame>
 #include <QInputDialog>
 #include <QLabel>
 #include <QScrollBar>
@@ -100,6 +101,8 @@
 #include <QPushButton>
 #include <QFile>
 #include <QSignalSpy>
+#include <QGuiApplication>
+#include <QGraphicsOpacityEffect>
 #include <csignal>
 
 #ifndef Q_OS_WIN
@@ -115,6 +118,341 @@
 
 Neuro_programm* Neuro_programm::self = nullptr;
 QList<Neuro_programm::LspErrorData> Neuro_programm::globalLspErrors;
+
+namespace {
+
+// Палитра левой панели кнопок (светлый Breeze) — общая для сборки панели
+// и для отрисовки кнопок в Neuro_programm::eventFilter.
+const QColor kSidebarActiveBg(0xd9, 0xe6, 0xf0);      // подложка активного режима
+const QColor kSidebarActiveAccent(0x3d, 0xae, 0xe9);   // акцентная полоса Breeze
+const QColor kSidebarChevronColor(0x6b, 0x6f, 0x72);   // шеврон выпадающего списка
+
+// Геометрия содержимого кнопки: иконка сверху, подпись под ней.
+constexpr int kSidebarIconTop    = 8;   // отступ от верхнего края кнопки до иконки
+constexpr int kSidebarIconSize   = 22;  // сторона иконки
+constexpr int kSidebarCaptionTop = kSidebarIconTop + kSidebarIconSize + 2; // подпись под иконкой
+constexpr int kSidebarCaptionH   = 13;  // высота строки подписи
+constexpr int kSidebarBtnH       = kSidebarCaptionTop + kSidebarCaptionH + 6; // высота кнопки
+
+// Высоты трёх верхних панелей (масштаб Qt Creator). Контейнер topContainerBar
+// всегда равен их сумме. Общие для конструктора и updateWidget3Padding.
+constexpr int kTitleBarH = 28;              // шапка окна (под кнопки управления)
+constexpr int kMenuBarH  = 26;              // файловое меню
+// Высота комбо по QSS (см. breezeComboQss): min-height 20 + padding 3+3 + border 1+1 = 28.
+constexpr int kRowItemH  = 28;              // высота комбо-строки (по фактическому комбо)
+// Единый боковой отступ верхних панелей. Равен вертикальному отступу иконки
+// в шапке ((28 - 18) / 2 = 5px), поэтому иконка и кнопка закрытия стоят
+// «в квадрате», а крайний левый комбобокс выровнен по иконке приложения.
+// Отступ иконки приложения = 5px (квадрат: справа отступ тоже 5).
+constexpr int kTitleBarSideMargin = 5;
+constexpr int kRowSideMargin = kTitleBarSideMargin;
+// Зазор между тройкой «файл / ✕ / функции» и правым краем дока
+// «Проекты и файлы» (по требованию — 2px).
+constexpr int kFileControlsDockGap = 2;
+constexpr int kWidget3H  = kRowItemH + 2;   // комбо (28) + 1px сверху + 1px снизу (нижняя линия — border)
+
+// Зазор от метки координат курсора в статусбаре до правого края окна.
+// Полоса статусбара прижата к правому краю, поэтому отступ держим полем layout.
+constexpr int kStatusCursorRightMargin = 10;
+
+// Сторона кнопок управления окном в шапке (свернуть/развернуть/закрыть).
+// Квадрат: глиф центрируется как по горизонтали, так и по вертикали.
+constexpr int kTitleButtonSide = 24;
+
+// Точка на окне, которую надо «взять мышью» у кастомной шапки: вход нажатия
+// в координатах окна (для захвата при выходе из maximized) и в координатах
+// самой панели (для startSystemMove).
+struct TitleGrab
+{
+    QPoint windowPos;
+    QPoint panelPos;
+    bool valid = false;
+};
+
+// Кнопка шапки с «нарисованным» глифом. Текстовые символы (—, 🗖, 🗙) зависят
+// от шрифта: у ✕ разная ширина и сдвиг внутри em-квадрата, из-за чего крестик
+// уезжал из центра красной кнопки. Здесь геометрия глифа задаётся явно, и
+// центрируется по точной пиксельной сетке (без дробных координат).
+class TitleBarButton : public QPushButton
+{
+public:
+    enum Glyph { Minimize, Maximize, Restore, Close };
+
+    explicit TitleBarButton(Glyph glyph, QWidget *parent = nullptr)
+        : QPushButton(parent), m_glyph(glyph)
+    {
+        setFixedSize(kTitleButtonSide, kTitleButtonSide);
+        setCursor(Qt::ArrowCursor);
+        setFocusPolicy(Qt::NoFocus);
+        setFlat(true);
+        setAttribute(Qt::WA_Hover, true);
+        setMouseTracking(true);
+    }
+
+    void setGlyph(Glyph glyph)
+    {
+        if (m_glyph == glyph)
+            return;
+        m_glyph = glyph;
+        update();
+    }
+
+protected:
+    bool event(QEvent *event) override
+    {
+        switch (event->type()) {
+        case QEvent::Enter:
+            m_hovered = true;
+            update();
+            break;
+        case QEvent::Leave:
+            m_hovered = false;
+            update();
+            break;
+        default:
+            break;
+        }
+        return QPushButton::event(event);
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, false);
+
+        const QRect r = rect();
+        if (isDown())
+            p.fillRect(r, m_hovered ? QColor(0xc8, 0xca, 0xcb) : QColor(0xe1, 0xe2, 0xe3));
+        else if (m_hovered)
+            p.fillRect(r, m_glyph == Close ? QColor(0xe8, 0x11, 0x23) : QColor(0xe1, 0xe2, 0xe3));
+
+        QColor stroke(0x23, 0x26, 0x29);
+        if (m_glyph == Close && m_hovered)
+            stroke = Qt::white;
+
+        p.setPen(QPen(stroke, 1.0));
+        p.setBrush(Qt::NoBrush);
+
+        // Целое смещение: при нечётной стороне глифа кнопка получает +1px,
+        // и глиф всё равно стоит ровно по центру (половина пикселя вниз-вправо
+        // незаметна, а «плывущий» крестик — нет).
+        const int cx = r.width() / 2;
+        const int cy = r.height() / 2;
+
+        switch (m_glyph) {
+        case Minimize: {
+            // Горизонтальная черта 10x1 ровно по центру.
+            p.fillRect(QRect(cx - 5, cy, 10, 1), stroke);
+            break;
+        }
+        case Maximize: {
+            // Пустой квадрат 9x9 (границы по целым пикселям).
+            p.drawRect(QRect(cx - 4, cy - 4, 9, 9).adjusted(0, 0, -1, -1));
+            break;
+        }
+        case Restore: {
+            // Два наложенных квадрата: задний сдвинут на 2px вправо-вверх.
+            p.drawRect(QRect(cx - 5, cy - 3, 7, 7).adjusted(0, 0, -1, -1));
+            p.fillRect(QRect(cx - 3, cy - 5, 8, 5), QColor(0xef, 0xf0, 0xf1));
+            p.drawRect(QRect(cx - 3, cy - 5, 8, 8).adjusted(0, 0, -1, -1));
+            break;
+        }
+        case Close: {
+            // Крестик 12x12: две диагонали через один и тот же центр.
+            const int d = 5;
+            p.drawLine(cx - d, cy - d, cx + d, cy + d);
+            p.drawLine(cx - d, cy + d, cx + d, cy - d);
+            break;
+        }
+        }
+    }
+
+private:
+    Glyph m_glyph;
+    bool m_hovered = false;
+};
+
+// Возвращает точку захвата для нажатия мышью внутри customTitleBarPanel.
+// Вынесено из eventFilter: нужнее и из mousePressEvent (widget-и не всегда
+// получают MouseButtonPress при живой обработке событий QMainWindow).
+static TitleGrab titleBarGrabPoint(QWidget *titlePanel, const QPoint &globalPos)
+{
+    TitleGrab grab;
+    if (!titlePanel || !titlePanel->isVisible())
+        return grab;
+    grab.panelPos = titlePanel->mapFromGlobal(globalPos);
+    if (!titlePanel->rect().contains(grab.panelPos))
+        return grab;
+    grab.windowPos = titlePanel->mapTo(titlePanel->window(), grab.panelPos);
+    grab.valid = true;
+    return grab;
+}
+
+// Развернуть/восстановить окно из шапки. Окно при этом вызывает
+// Neuro_programm::syncTitleBarMaximizeGlyph() через changeEvent, поэтому
+// глиф кнопки «Развернуть/Восстановить» остаётся актуальным.
+static void toggleWindowMaximized(QMainWindow *window)
+{
+    if (window->isMaximized() || window->isFullScreen())
+        window->showNormal();
+    else
+        window->showMaximized();
+}
+
+// Шеврон "v" для кнопок с выпадающим списком. Рисуется кодом, а не берётся из
+// ресурсов: панель всегда светлая, а SVG в тёмной теме даёт невидимый штрих.
+QPixmap makeSidebarChevron(int logicalSide, qreal dpr, const QColor &color)
+{
+    if (dpr <= 0.0) dpr = 1.0;
+    const int pxSide = qMax(1, qRound(logicalSide * dpr));
+
+    QPixmap pm(pxSide, pxSide);
+    pm.fill(Qt::transparent);
+
+    QPainter painter(&pm);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setPen(QPen(color, qMax(1.1, logicalSide * 0.16),
+                        Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    const qreal l = logicalSide * 0.30;
+    const qreal r = logicalSide * 0.70;
+    const qreal top = logicalSide * 0.40;
+    const qreal bottom = logicalSide * 0.62;
+    painter.drawPolyline(QPolygonF({QPointF(l, top), QPointF(logicalSide / 2.0, bottom),
+                                    QPointF(r, top)}));
+    painter.end();
+
+    pm.setDevicePixelRatio(dpr);
+    return pm;
+}
+
+} // namespace
+
+// Стандартное поведение клиентской шапки (Qt Creator/Breeze):
+//   ЛКМ по пустому месту          — системное перемещение (startSystemMove);
+//   двойной клик ЛКМ              — развернуть/восстановить;
+//   СКМ (колесо)                  — отправить окно на задний план;
+//   ПКМ                           — системное меню (Переместить, Размер, ...).
+// Захват по ЛКМ и двойной клик по панели повторяют это же поведение, поэтому
+// логика собрана в одном месте.
+bool Neuro_programm::handleTitleBarMouse(QMainWindow *window, QObject *obj, QMouseEvent *event)
+{
+    QWidget *titlePanel = window->findChild<QWidget *>(QStringLiteral("customTitleBarPanel"));
+
+    switch (event->type()) {
+    case QEvent::MouseButtonDblClick:
+        if (event->button() != Qt::LeftButton)
+            break;
+        if (!titleBarGrabPoint(titlePanel, event->globalPosition().toPoint()).valid)
+            break;
+        toggleWindowMaximized(window);
+        return true;
+
+    case QEvent::MouseButtonPress: {
+        const TitleGrab grab = titleBarGrabPoint(titlePanel, event->globalPosition().toPoint());
+        if (!grab.valid)
+            break;
+
+        // Средняя кнопка: в KDE отправляет окно на задний план.
+        if (event->button() == Qt::MiddleButton) {
+            if (QWindow *handle = window->windowHandle())
+                handle->lower();
+            return true;
+        }
+
+        // Правая кнопка: стандартное меню окна.
+        if (event->button() == Qt::RightButton) {
+            // В Qt нет QWindow::showSystemMenu() (ни в 6.5, ни в 6.12): меню
+            // окна целиком на нашей стороне, поэтому собираем его сами и на
+            // Wayland, и на X11 — одинаковое поведение и тексты.
+            QMenu menu(window);
+            QAction *actMove    = menu.addAction(QObject::tr("Переместить"));
+            menu.addSeparator();
+            QAction *actMin     = menu.addAction(QObject::tr("Свернуть"));
+            QAction *actMax     = menu.addAction(window->isMaximized() ? QObject::tr("Восстановить")
+                                                                       : QObject::tr("Развернуть"));
+            menu.addSeparator();
+            QAction *actClose   = menu.addAction(QObject::tr("Закрыть"));
+            actMove->setEnabled(false); // системное перемещение доступно мышью
+            actMin->setEnabled(!window->isMinimized());
+            QAction *chosen = menu.exec(event->globalPosition().toPoint());
+            if (chosen == actMin)
+                window->showMinimized();
+            else if (chosen == actMax)
+                toggleWindowMaximized(window);
+            else if (chosen == actClose)
+                window->close();
+            return true;
+        }
+
+        // Левая кнопка по пустому месту: сразу «берём» окно мышью.
+        // startSystemMove() — единственный переносимый способ перетаскивания
+        // (на Wayland move() не поддерживается вовсе). Для развёрнутого окна
+        // вызываем то же самое: композитор сам расправит окно под курсором
+        // («выдёргивание» из maximized), как это делает Qt Creator.
+        // Важно: события не поглощаем молча — при неверии платформы отдаём
+        // событие дальше, чтобы клик не терялся.
+        if (event->button() == Qt::LeftButton) {
+            if (QWindow *handle = window->windowHandle()) {
+                if (handle->startSystemMove())
+                    return true;
+            }
+        }
+        break;
+    }
+
+    case QEvent::MouseButtonRelease:
+        // Сюда попадаем, только если startSystemMove() не взял мышь в захват:
+        // события просто пробрасываем дальше (без своего drag-состояния).
+        break;
+
+    default:
+        break;
+    }
+
+    Q_UNUSED(obj);
+    return false;
+}
+
+// QSS, воспроизводящий вид Breeze-комбобокса. Нужен, потому что родительский
+// topWrapper накатывает `QWidget { border: none !important; ... }`, который
+// перекрывает нативную отрисовку Breeze. Собственный стиль виджета перекрывает
+// унаследованный от предка. Один и тот же QSS используют комбо и левой строки,
+// и правой панели сплит-режима.
+static QString breezeComboStyleSheet()
+{
+    return QStringLiteral(
+        "QComboBox { background-color: #fcfcfc; border: 1px solid #bdc3c7; border-radius: 3px; padding: 3px 22px 3px 8px; min-height: 20px; color: #232629; } "
+        "QComboBox:hover { border: 1px solid #3daee9; } "
+        "QComboBox:focus { border: 1px solid #3daee9; } "
+        "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border: none; background: transparent; } "
+        // Стрелка — картинка-шеврон. Рисовать её кодом нельзя: при активном
+        // styleSheet стрелку отрисовывает QStyleSheetStyle мимо QStyle.
+        // Здесь оформление всегда светлое (фон #fcfcfc), поэтому и шеврон тёмный.
+        "QComboBox::down-arrow { image: url(:/Data/system_icons/chevron-down.svg); width: 12px; height: 12px; } "
+        "QComboBox QAbstractItemView { border: 1px solid #bdc3c7; background-color: #ffffff; selection-background-color: #3daee9; selection-color: #ffffff; }");
+}
+
+// Breeze-пиктограмма строки: контур «стрелка + дуга» (отмена/повтор).
+// Фон прозрачный; неактивное состояние Qt гасит по opacity сам.
+static QByteArray rowUndoGlyphSvg(bool redo)
+{
+    if (redo) {
+        return QByteArray(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'>"
+            "<path fill='none' stroke='#4b4e50' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'"
+            " d='M10 3.5 13.5 7 10 10.5'/>"
+            "<path fill='none' stroke='#4b4e50' stroke-width='1.8' stroke-linecap='round'"
+            " d='M13.4 7H6.3a3.9 3.9 0 0 0 0 7.8H9'/>"
+            "</svg>");
+    }
+    return QByteArray(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'>"
+        "<path fill='none' stroke='#4b4e50' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'"
+        " d='M6 3.5 2.5 7 6 10.5'/>"
+        "<path fill='none' stroke='#4b4e50' stroke-width='1.8' stroke-linecap='round'"
+        " d='M2.6 7h7.1a3.9 3.9 0 0 1 0 7.8H7'/>"
+        "</svg>");
+}
 
 Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     : QMainWindow(parent)
@@ -165,15 +503,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // Применяем многослойную иконку к окну
     this->setWindowIcon(appIcon);
 
-    statusLogLabel = new ElidedLabel(this); //
-    statusLogLabel->setObjectName("statusLogLabel"); //
-    statusLogLabel->setStyleSheet("color: #ef5350; font-weight: bold;"); //
-    statusLogLabel->setMaximumWidth(400); //
-    statusLogLabel->setFullText("Jedi: Готов к работе"); //
-
-    // Сразу монтируем его в левый угол статусбара
-    ui->statusbar->addWidget(statusLogLabel, 0); //
-    statusLogLabel->show(); //
+    // Лейбл статуса Jedi/PyTorch в левом углу статусбара УДАЛЁН по требованию UI.
+    // Указатель остаётся nullptr, все обращения к нему защищены if (statusLogLabel).
+    statusLogLabel = nullptr;
 
     if (ui->widget_4)
     {
@@ -550,6 +882,13 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         CodeEditor *currentEditor = currentPage->findChild<CodeEditor*>();
         if (!currentEditor) return;
 
+        // Смена активного документа слева: переподключаем синхронную прокрутку
+        // к новому левому редактору и пересчитываем diff панелей сплита.
+        if (this->btnSplitScreen && this->btnSplitScreen->isChecked()) {
+            this->installScrollSyncConnections();
+            this->scheduleSplitDiffRecompute();
+        }
+
         connect(currentEditor, &CodeEditor::textChanged, this, [this, currentEditor]() {
             // 1. Получаем путь строго из objectName виджета, убирая рассинхронизацию вкладок
             QString absoluteFilePath = currentEditor->objectName();
@@ -793,6 +1132,19 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     //this->setStyleSheet("QMainWindow { background-color: blue; }");
 
     // =========================================================================
+    // 0. ОТРИСОВКА ИКОНКИ / ПОДСВЕТКИ / ШЕВРОНА НА КНОПКАХ ЛЕВОЙ ПАНЕЛИ
+    // =========================================================================
+    // Почему не штатными средствами QToolButton:
+    //  - QToolButton сам масштабирует и подменяет иконку (особенно под
+    //    QStyleSheetStyle), из-за чего иконка на отдельных кнопках/режимах
+    //    исчезала;
+    //  - стиль Fusion не даёт стабильной подложки активного режима, а палитра
+    //    QSS-фона меняется при смене темы.
+    // Поэтому иконку, подложку checked-состояния и шеврон выпадающего списка
+    // рисует один фильтр событий (Neuro_programm::eventFilter) поверх кнопки:
+    // слой полностью наш, элементы не перекрывают пиксели друг друга.
+
+    // =========================================================================
     // 1. СОЗДАНИЕ ВЕРТИКАЛЬНОЙ ПАНЕЛИ НА БАЗЕ QWIDGET (IDE СТИЛЬ)
     // =========================================================================
     QWidget *leftSideBarContainer = new QWidget(this);
@@ -822,28 +1174,15 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     QVBoxLayout *sidebarLayout = new QVBoxLayout(leftSideBarContainer);
     sidebarLayout->setContentsMargins(0, 0, 0, 0);
-    sidebarLayout->setSpacing(6);
+    // Между блоками кнопок — только явные промежутки, поэтому внутри групп
+    // кнопки стоят впритык друг к другу (spacing = 0).
+    sidebarLayout->setSpacing(0);
 
-    // В CSS оставляем только правила для кнопок-ховеров, убрав background-color панели
-    QString buttonStyle =
-            "QToolButton {"
-            " background-color: transparent !important;"
-            " border: none !important;"
-            " margin: 0px 0px 0px 0px !important;"
-            " padding: 0px 0px !important;"
-            " border-radius: 0px !important;"
-            "}"
-            /* Мягкий серый цвет выделения при наведении мыши */
-            "QToolButton:hover {"
-            " background-color: #e4e5e6 !important;"
-            " border: none !important;"
-            "}"
-            "QToolButton QLabel {"
-            " color: #232629 !important;"
-            "}"
-            "QToolButton:hover QLabel {"
-            " color: #000000 !important;"
-            "}";
+    // Панель и КНОПКИ рисуются нашим кодом (см. eventFilter), QSS для кнопок не
+    // используется: applyGlobalFonts() переписывает qApp->setStyleSheet() уже
+    // после сборки панели, и QToolButton под QStyleSheetStyle получает свою
+    // рамку с паддингами — кнопки «обводились», а подписи обрезались.
+    // Никакого setStyleSheet() на кнопки не навешиваем.
 
 
     // =========================================================================
@@ -874,19 +1213,24 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     actSTM_work->setCheckable(true);
 
     QList<SidebarButtonConfig> buttonConfigs = {
+        // ВАЖНО: только QIcon(":/..."), без QIcon::fromTheme. fromTheme ищет тему
+        // значков и может вернуть ПУСТУЮ иконку, если в системе нет подходящего
+        // файла — именно так пропадала иконка «Настройки ИИ».
         {&actProject, "Проект", QIcon(":/Data/system_icons/document-open.svg")},
-        {&actControlPanel, "Настройки ИИ", QIcon::fromTheme(":/Data/system_icons/configure.svg")},
+        {&actControlPanel, "Настройки ИИ", QIcon(":/Data/system_icons/configure.svg")},
         {&actTensor, "Графики", QIcon(":/Data/system_icons/labplot-xy-interpolation-curve.svg")},
         {&actPip, "Сессии", QIcon(":/Data/system_icons/table.svg")},
         {&actSearch, "Пакеты", QIcon(":/Data/system_icons/edit-find.svg")},
         {nullptr, "", QIcon()},
-        {&actStartTrain, "Обучение", QIcon(":/Data/system_icons/media-playback-start_2.svg")},
+        // media-playback-start.svg — чистый залитый треугольник. Вариант "_2"
+        // нарисован «контуром» с почти чёрным штрихом и на панели читался как пустое место.
+        {&actStartTrain, "Обучение", QIcon(":/Data/system_icons/media-playback-start.svg")},
         {&actDebug, "Дебаг", QIcon(":/Data/system_icons/media-playback-start_3.svg")},
         {&actSTM, "Прошивка", QIcon(":/Data/system_icons/view-certificate.svg")},
         {&actSTM_work, "Работа STM", QIcon(":/Data/system_icons/computer.svg")}
     };
 
-    sidebarLayout->addSpacing(11);
+    sidebarLayout->addSpacing(2); // кнопки прижаты к самому верху панели
 
     // =========================================================================
     // НАДЁЖНЫЙ КАНOНИЧНЫЙ МЕНЕДЖЕР АВТО-ОТЖАТИЯ СОСЕДНИХ КНОПОК MLOps
@@ -900,7 +1244,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     for (const auto& config : buttonConfigs)
     {
         if (config.text.isEmpty()) {
-            sidebarLayout->addStretch(1); // Расталкивает элементы
+            // Явно видимое свободное пространство между «Пакеты» и инженерным блоком.
+            sidebarLayout->addSpacing(32);
             continue;
         }
 
@@ -945,12 +1290,16 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         btn->setIcon(config.icon);
         btn->setIconSize(QSize(22, 22));
         btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
-        btn->setStyleSheet(buttonStyle);
         btn->setAutoRaise(true);   // Плоская кнопка без рамки/3D-утопления
+
+        // Оригинальная иконка кнопки: её рисует фильтр событий (см. eventFilter),
+        // поэтому смена размера/темы и checked-состояние не могут её «потерять».
+        btn->setProperty("sidebarIcon", config.icon);
+
         btn->setMinimumWidth(68);
         btn->setMaximumWidth(68);
         btn->setFixedWidth(68);
-        btn->setFixedHeight(54);
+        btn->setFixedHeight(kSidebarBtnH);
 
         // ==== ИНТЕГРАЦИЯ В СИСТЕМУ ВЗАИМОИСКЛЮЧЕНИЯ С УЛЬТРА-UX ТУМБЛЕРОМ ====
         // Если кнопка переключаемая и это НЕ независимый "Поиск" или "Проект" — шьем её в группу!
@@ -972,20 +1321,31 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             });
         }
 
-        // Создаем текстовую подпись под иконкой
-        QLabel *lbl = new QLabel(config.text, btn);
-        lbl->setAlignment(Qt::AlignCenter);
-        lbl->setStyleSheet(QStringLiteral("color: #b9bbbe; background: transparent; border: none;"));
-        QFont lblFont = lbl->font();
-        lblFont.setPixelSize(9);
-        lblFont.setBold(true);
-        lbl->setFont(lblFont);
+        // Подпись под иконкой. Рисуется нашим кодом (eventFilter -> Paint),
+        // поэтому текст хранится в свойстве кнопки: QLabel под QSS-темой
+        // обрезался рамкой QToolButton и не давал управлять отступами.
+        btn->setProperty("sidebarCaption", config.text);
 
-        QVBoxLayout *btnLayout = new QVBoxLayout(btn);
-        btnLayout->setContentsMargins(0, 6, 0, 4);
-        btnLayout->setSpacing(0);
-        btnLayout->addStretch(1);
-        btnLayout->addWidget(lbl, 0, Qt::AlignHCenter | Qt::AlignBottom);
+        // Иконка, подложка активного режима, подпись и шеврон выпадающего списка
+        // рисуются нашим кодом (см. eventFilter). Фильтр нужен каждой кнопке,
+        // у которой есть меню — ему выставляется свойство sidebarHasMenu.
+        btn->installEventFilter(this);
+
+        // Тонкая линия во всю ширину панели над «Обучение»: 6px от «Пакеты»,
+        // затем 1px линия и 4px зазора до самой кнопки.
+        if (config.text == QStringLiteral("Обучение")) {
+            sidebarLayout->addSpacing(6);
+
+            QFrame *sep = new QFrame(leftSideBarContainer);
+            sep->setObjectName(QStringLiteral("leftSidebarSeparator"));
+            sep->setAttribute(Qt::WA_StyledBackground, true);
+            sep->setFixedSize(68, 1);
+            sep->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+            sep->setStyleSheet(QStringLiteral("border: none; background-color: #bcbebf;"));
+            sidebarLayout->addWidget(sep, 0, Qt::AlignHCenter);
+
+            sidebarLayout->addSpacing(4);
+        }
 
         sidebarLayout->addWidget(btn);
     }
@@ -1022,6 +1382,11 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
             btnTrain->setMenu(modeMenu);
             btnTrain->setPopupMode(QToolButton::InstantPopup);
+
+            // Значок «есть выпадающий список» у правого края кнопки.
+            btnTrain->setProperty("sidebarHasMenu", true);
+            btnTrain->update(); // перерисовать шеврон сразу
+            btnTrain->installEventFilter(this); // перестановка значка при ресайзе кнопки
 
             // Путь к файлу конфигурации
             const QString pystudioConfPath = QDir::homePath() + "/.config/PyTorchStudio/pystudio.conf";
@@ -1247,6 +1612,7 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         {
             actProject->setChecked(false);
         }
+        this->updateStatusBarButtonsGeometry();
     });
 
     // 1. Создаем НАСТОЯЩИЙ QToolBar, чтобы он аппаратно занимал 100% ширины поверх доков!
@@ -1265,8 +1631,21 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         topContainerBar->layout()->setSpacing(0);
     }
 
+    // Единая точка правды для высот трёх верхних панелей. Высота контейнера
+    // topContainerBar всегда равна их сумме (см. ниже установку высоты).
+    // Высоты трёх панелей берутся из общих констант (см. kTitleBarH/kMenuBarH/kWidget3H).
+
     // 3. Заставляем тулбар намертво подчиняться цветам темной/светлой темы
     topContainerBar->setAttribute(Qt::WA_StyledBackground, true);
+
+    // Расширение (кнопка «>>») не используется, но входит в minimumSizeHint и
+    // раздувала тулбар до 98px вместо 86 — нижнее ребро рисовалось ниже панели
+    // комбо второй линией. Отключаем расширение и гасим саму кнопку.
+    topContainerBar->setContextMenuPolicy(Qt::PreventContextMenu);
+    if (QWidget *extButton = topContainerBar->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button"))) {
+        extButton->hide();
+        extButton->setFixedSize(0, 0);
+    }
 
     topContainerBar->setStyleSheet(
                 "QToolBar#topContainerBar {"
@@ -1274,11 +1653,28 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 "   border: none;"               // ПОЛНОСТЬЮ УДАЛЯЕТ СЕРУЮ ЛИНЕЙКУ СНИЗУ!
                 "   padding: 0px;"
                 "   margin: 0px;"
+                "   spacing: 0px;"               // без внутренних зазоров QToolBarLayout
+                "}"
+                // Ручка (handle) и расширение не нужны и не должны отнимать место.
+                "QToolBar#topContainerBar::handle {"
+                "   width: 0px;"
+                "   margin: 0px;"
+                "   padding: 0px;"
+                "   image: none;"
+                "}"
+                // Кнопка-расширение «>>» схлопнута в ноль.
+                "QToolBar#topContainerBar QToolButton#qt_toolbar_ext_button {"
+                "   min-width: 0px;"
+                "   max-width: 0px;"
+                "   min-height: 0px;"
+                "   max-height: 0px;"
+                "   border: none;"
+                "   image: none;"
                 "}"
                 );
 
-    // 5. Жестко фиксируем итоговую высоту (35 шапка + 35 меню + 30 чипы = 100px)
-    topContainerBar->setFixedHeight(85);
+    // Высота контейнера окончательно задаётся ниже (блок 4), с учётом
+    // внутренних полей QToolBar — иначе нижняя панель комбо обрезается.
 
     // Горизонтально тулбар НЕ должен раздувать окно: QToolBar по умолчанию заявляет
     // минимальную ширину по содержимому, и вместе с широкой строкой (fileComboBox +
@@ -1310,35 +1706,48 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // 2. Красим сам тулбар и промежуточный контейнер
     topContainerBar->setStyleSheet("QToolBar#topContainerBar { background-color: #eff0f1 !important; border: none !important; }");
 
-    // 3. Накатываем сквозной StyleSheet на внутренние панели, принудительно затирая градиенты Fusion
+    // 3. Накатываем сквозной StyleSheet на внутренние панели, принудительно затирая градиенты Fusion.
+    //    ВАЖНО: рамки-разделители здесь НЕ задаются. У каждой линии ровно один хозяин:
+    //      - шапка ↔ меню — виджет titleMenuSeparator (палитра + 1px высота, см. ниже);
+    //      - меню ↔ панель комбо — отдельный 1px-виджет menuRowSeparator;
+    //      - низ панели комбо — QWidget#widget_3 в его собственном QSS.
+    //    Иначе QSS-рамка (приоритетнее палитры) рисуется в границах самого менюбара,
+    //    попадает под фон QMenuBar::item:selected и линия визуально пропадает.
     topWrapper->setStyleSheet(
-                // Красим подложку всех трех панелей внутри вертикального стека
+                // Красим подложку панелей внутри вертикального стека (без рамок!).
+                // ВАЖНО: stylesheet наследуется потомками. Если исключить только
+                // сами сепараторы, правило QWidget всё равно окажется активным для
+                // них (оно пришло от предка), и QStyleSheetStyle закрасит их
+                // 1px-полосу фоном #eff0f1 — линии исчезали.
+                // Поэтому для сепараторов прямо отключаем отрисовку фона QSS.
                 "QWidget {"
                 "   background-color: #eff0f1 !important;"
+                "   border: none !important;"
+                "}"
+                "QWidget#titleMenuSeparator, QWidget#menuRowSeparator, "
+                "QWidget#comboRowSeparator {"
+                "   background: none !important;"
                 "   border: none !important;"
                 "}"
                 // Настройка текстовых элементов меню ("Файл", "Правка")
                 "QMenuBar {"
                 "   background-color: #eff0f1 !important;"
-                "   border-top: 1px solid #bcbebf !important;" // линия под шапкой окна
+                "   border: none !important;" // линии рисуют отдельные 1px-виджеты
                 "}"
                 "QMenuBar::item {"
                 "   background: transparent !important;"
                 "   color: #232629 !important;" // Контрастный темный текст
-                "   padding: 4px 8px !important;"
+                "   padding: 2px 8px !important;"
                 "}"
                 "QMenuBar::item:selected {" // Эффект наведения на пункт меню
                 "   background-color: #e4e5e6 !important;"
                 "   color: #000000 !important;"
                 "}"
-                // Дополнительно страхуем кастомную шапку и панель виджетов
+                // Дополнительно страхуем кастомную шапку.
+                // Панель комбо (widget_3) намеренно исключена: у неё свой QSS ниже,
+                // глобальный `background` перебивал бы её собственное оформление.
                 "QWidget#customTitleBarPanel {"
                 "   background-color: #eff0f1 !important;"
-                "}"
-                // Линия-разделитель: сверху — между меню и панелью комбобоксов
-                "QWidget#widget_3 {"
-                "   background-color: #eff0f1 !important;"
-                "   border-top: 1px solid #bcbebf !important;"
                 "}"
                 );
 
@@ -1434,6 +1843,95 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                                                    "QLabel { background-color: #d1fae5; color: #065f46; border-radius: 3px; padding: 2px 4px; }"
                                                    ));
             infoBarLayout->insertWidget(insertIndex++, lblSessionIndicator);
+
+            // 3.6. КНОПКИ УПРАВЛЕНИЯ СПЛИТ-РЕЖИМОМ (однопанельный режим).
+            // Обе стоят ПЕРЕД кнопкой активации сплита (btnSplitScreen):
+            //   1) btnSyncScroll  — синхронное пролистывание содержимого панелей;
+            //   2) btnSplitLayout — выпадающий список раскладок 1:1 / 1:2 / 2:1 / 2:2.
+            // В стиле однопанельного режима они видны всегда и не скрываются
+            // при включении сплита (нужны для переключения раскладки на лету).
+
+            // 3.6.1. СИНХРОННОЕ ПРОЛИСТЫВАНИЕ
+            btnSyncScroll = new QToolButton(ui->widget_3);
+            btnSyncScroll->setObjectName(QStringLiteral("btnSyncScroll"));
+            btnSyncScroll->setCheckable(true);
+            btnSyncScroll->setChecked(this->m_syncScrollEnabled);
+            btnSyncScroll->setCursor(Qt::PointingHandCursor);
+            btnSyncScroll->setToolTip(QStringLiteral(
+                "Синхронное сравнение панелей (1:1):\n"
+                "• панели прокручиваются вместе по соответствующим строкам;\n"
+                "• добавленные строки — зелёным, удалённые — красным,\n"
+                "  изменённые — жёлтым с посимвольной подсветкой."));
+            btnSyncScroll->setIcon(QIcon::fromTheme(
+                QStringLiteral("view-split-effect"),
+                QIcon(QStringLiteral(":/Data/system_icons/labplot-xy-interpolation-curve.svg"))));
+            btnSyncScroll->setIconSize(QSize(15, 15));
+            btnSyncScroll->setFixedSize(24, 24);
+            btnSyncScroll->setStyleSheet(QStringLiteral(
+                "QToolButton { border: 1px solid #cbd5e1; background-color: #f8fafc; border-radius: 4px; }"
+                "QToolButton:hover { background-color: #e2e8f0; border-color: #94a3b8; }"
+                "QToolButton:checked { background-color: #93cee9; border-color: #007ACC; }"));
+            infoBarLayout->insertWidget(insertIndex++, btnSyncScroll);
+
+            connect(btnSyncScroll, &QToolButton::toggled, this, [this](bool checked) {
+                this->m_syncScrollEnabled = checked;
+                this->updateScrollSyncState();
+                // Включаем/выключаем diff-подсветку различий панелей.
+                if (checked) {
+                    this->scheduleSplitDiffRecompute();
+                } else {
+                    this->clearSplitDiffHighlight();
+                }
+            });
+
+            // 3.6.2. РАСКЛАДКА СПЛИТ-РЕЖИМА (выпадающий список)
+            btnSplitLayout = new QToolButton(ui->widget_3);
+            btnSplitLayout->setObjectName(QStringLiteral("btnSplitLayout"));
+            btnSplitLayout->setCursor(Qt::PointingHandCursor);
+            btnSplitLayout->setToolTip(QStringLiteral("Раскладка панелей сплит-режима"));
+            btnSplitLayout->setIcon(QIcon::fromTheme(
+                QStringLiteral("view-grid"),
+                QIcon(QStringLiteral(":/Data/system_icons/configure.svg"))));
+            btnSplitLayout->setIconSize(QSize(15, 15));
+            btnSplitLayout->setFixedSize(24, 24);
+            btnSplitLayout->setStyleSheet(btnSyncScroll->styleSheet());
+            // Меню раскладок. Время выбора — при каждом клике по пункту.
+            {
+                auto *layoutMenu = new QMenu(btnSplitLayout);
+                layoutMenu->setStyleSheet(
+                    "QMenu { background-color: #ffffff; color: #1e1e1e; border: 1px solid #cbd5e1; font-family: monospace; }"
+                    "QMenu::item { padding: 6px 24px 6px 16px; background: transparent; }"
+                    "QMenu::item:selected { background-color: #e2e8f0; color: #000000; font-weight: bold; }");
+
+                actSplit1x1 = layoutMenu->addAction(QStringLiteral("1:1  — две панели"));
+                actSplit1x2 = layoutMenu->addAction(QStringLiteral("1:2  — верх и две нижние"));
+                actSplit2x1 = layoutMenu->addAction(QStringLiteral("2:1  — две верхние и низ"));
+                actSplit2x2 = layoutMenu->addAction(QStringLiteral("2:2  — четыре панели"));
+
+                btnSplitLayout->setMenu(layoutMenu);
+                btnSplitLayout->setPopupMode(QToolButton::InstantPopup);
+            }
+            infoBarLayout->insertWidget(insertIndex++, btnSplitLayout);
+
+            connect(actSplit1x1, &QAction::triggered, this, [this]() {
+                this->onSplitLayoutActionTriggered(SplitLayout::Split1x1);
+            });
+            connect(actSplit1x2, &QAction::triggered, this, [this]() {
+                this->onSplitLayoutActionTriggered(SplitLayout::Split1x2);
+            });
+            connect(actSplit2x1, &QAction::triggered, this, [this]() {
+                this->onSplitLayoutActionTriggered(SplitLayout::Split2x1);
+            });
+            connect(actSplit2x2, &QAction::triggered, this, [this]() {
+                this->onSplitLayoutActionTriggered(SplitLayout::Split2x2);
+            });
+
+            // Визуальная пометка выбора (радио-галочка в меню).
+            if (actSplit1x1) actSplit1x1->setCheckable(true);
+            if (actSplit1x2) actSplit1x2->setCheckable(true);
+            if (actSplit2x1) actSplit2x1->setCheckable(true);
+            if (actSplit2x2) actSplit2x2->setCheckable(true);
+            if (actSplit1x1) actSplit1x1->setChecked(true);
 
             // 4. КНОПКА БЫСТРОГО РАЗДЕЛЕНИЯ ЭКРАНА (Сплиттер)
             btnSplitScreen = new QToolButton(ui->widget_3);
@@ -1593,8 +2091,19 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             // // А. Подключаем триггер проверки к смене файлов в левом комбобоксе
             // connect(ui->fileComboBox, &QComboBox::currentIndexChanged, this, updateSplitButtonActivity);
 
-            connect(this->btnSplitScreen, &QToolButton::clicked, this, [this](bool checked) {
+            // Обработчик переключения сплита висит на toggled (а не clicked):
+            // toggled срабатывает на ЛЮБОЕ изменение checked — и от клика
+            // пользователя, и от программного setChecked(false) в кнопках
+            // закрытия панелей. Раньше здесь был clicked, из-за чего ручной
+            // вызов clicked(false) из обработчиков закрытия вёл себя
+            // непредсказуемо (двойное/обратное переключение → «сломанные» панели).
+            connect(this->btnSplitScreen, &QToolButton::toggled, this, [this](bool checked) {
                 if (!ui->mainHorizontalSplitter || !ui->widgetRightCharts || !ui->widget_3) return;
+                // Защита от реентерабельности: split-off трогает видимость кнопок,
+                // которые могут снова вызвать toggled.
+                if (m_splitToggleBusy) return;
+                m_splitToggleBusy = true;
+                struct Guard { bool &f; ~Guard(){ f = false; } } guard{ m_splitToggleBusy };
 
                 QHBoxLayout *infoBarLayout = qobject_cast<QHBoxLayout*>(ui->widget_3->layout());
                 if (!infoBarLayout) return;
@@ -1625,6 +2134,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     if (this->lblHardwareStatus)   this->lblHardwareStatus->setVisible(false);
                     if (this->lblDataCounter)      this->lblDataCounter->setVisible(false);
                     if (this->lblSessionIndicator) this->lblSessionIndicator->setVisible(false);
+
+                    // 1a. Убираем однопанельные кнопки тулбара (миникарта, ИИ-модели):
+                    //     в сплит-режиме они не нужны и раньше «проступали» поверх
+                    //     правой панели, когда строку сдвигала левая группа.
+                    if (this->btnMinimapToggle)    this->btnMinimapToggle->setVisible(false);
+                    if (this->btnAiMemoryToggle)   this->btnAiMemoryToggle->setVisible(false);
 
                     // 2. В сплит-режиме миникарты нет. Состояние кнопки НЕ трогаем:
                     //    пользовательский выбор должен сохраниться для возврата в однопанельный режим.
@@ -1711,35 +2226,13 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                     rightLayout->addWidget(this->rightEditor);
 
-                    // 4. Кнопка закрытия ЛЕВОЙ панели (с иконкой ✕ вместо пустого квадрата)
-                    if (!this->m_btnCloseLeftPane) {
-                        this->m_btnCloseLeftPane = new QToolButton(ui->widget_3);
-                        this->m_btnCloseLeftPane->setObjectName(QStringLiteral("btnCloseLeftPane"));
-                        this->m_btnCloseLeftPane->setText(QStringLiteral("✕"));
-                        this->m_btnCloseLeftPane->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
-                        this->m_btnCloseLeftPane->setToolTip(QStringLiteral("Закрыть левую панель редактора"));
-                        this->m_btnCloseLeftPane->setFixedSize(22, 22);
-                        this->m_btnCloseLeftPane->setStyleSheet(closePaneButtonStyle);
-
-                        // Монтируем сразу за координатами левой каретки
-                        int idx = infoBarLayout->indexOf(ui->cursorPosLabel);
-                        if (idx != -1) {
-                            infoBarLayout->insertWidget(idx + 1, this->m_btnCloseLeftPane);
-                        } else {
-                            infoBarLayout->addWidget(this->m_btnCloseLeftPane);
-                        }
-
-                        connect(this->m_btnCloseLeftPane, &QToolButton::clicked, this, [this]() {
-                            // Закрытие ЛЕВОЙ панели = просто возврат в однопанельный режим.
-                            // Раньше здесь текст правого редактора копировался в левый
-                            // и левой странице присваивался objectName правого файла.
-                            // Из-за этого две страницы получали ОДИН путь, и закрытие
-                            // одного файла крестиком закрывало/задевало оба документа.
-                            this->btnSplitScreen->setChecked(false);
-                            this->btnSplitScreen->clicked(false);
-                        });
+                    // 4. Кнопка закрытия ЛЕВОЙ панели уже создана в
+                    // ensureFileControlsGroup и входит в m_fileControlsGroup
+                    // (в конце ряда, как ✕ правой панели). Здесь только
+                    // показываем её — создавать/переставлять не нужно.
+                    if (this->m_btnCloseLeftPane) {
+                        this->m_btnCloseLeftPane->setVisible(true);
                     }
-                    this->m_btnCloseLeftPane->setVisible(true);
 
                     // Принудительно приводим координаты левой панели к новому формату
                     this->updateCursorPositionIndicator();
@@ -1748,21 +2241,34 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     if (!this->m_rightToolbarGroup) {
                         this->m_rightToolbarGroup = new QWidget(ui->widget_3);
                         this->m_rightToolbarGroup->setObjectName(QStringLiteral("rightToolbarGroup"));
-                        QHBoxLayout *groupLayout = new QHBoxLayout(this->m_rightToolbarGroup);
-                        groupLayout->setContentsMargins(0, 0, 0, 0);
-                        groupLayout->setSpacing(6);
 
-                        // Тонкий вертикальный разделитель между левой и правой группой на баре
-                        QFrame *sep = new QFrame(this->m_rightToolbarGroup);
-                        sep->setFrameShape(QFrame::VLine);
-                        sep->setFrameShadow(QFrame::Plain);
-                        sep->setStyleSheet(QStringLiteral("color: #cbd5e1; background-color: #cbd5e1; width: 1px; margin: 2px 4px;"));
-                        groupLayout->addWidget(sep);
+                        // ВАЖНО: внутри контейнера НЕТ QHBoxLayout. Детей раскладывает
+                        // layoutRightToolbarGroup() точными координатами (как левую
+                        // тройку в ensureFileControlsGroup). Если оставить layout, Qt
+                        // на каждом ресайзе/активации ПЕРЕзаливает детей по-своему —
+                        // и правые кнопки «прилипают» к низу панели, игнорируя ручную
+                        // геометрию. Порядок детей фиксируем в m_rightGroupKids.
 
-                        // Выбор файла в правой панели
+                        // Undo/Redo правой панели — те же кнопки, что и в
+                        // однопанельном режиме (общий фабричный метод).
+                        this->m_rightBtnUndo = this->makeUndoButton(
+                                    QStringLiteral("rightBtnUndo"), false, this->m_rightToolbarGroup);
+                        this->m_rightBtnRedo = this->makeUndoButton(
+                                    QStringLiteral("rightBtnRedo"), true, this->m_rightToolbarGroup);
+
+                        // Выбор файла в правой панели. Ширина АДАПТИВНАЯ: поле
+                        // тянется по остатку строки (stretch во всю свободную
+                        // ширину), не уже 90px и не шире 220px — как в левой панели.
                         this->m_rightFileComboBox = new QComboBox(this->m_rightToolbarGroup);
-                        this->m_rightFileComboBox->setFixedWidth(180);
-                        groupLayout->addWidget(this->m_rightFileComboBox);
+                        this->m_rightFileComboBox->setSizeAdjustPolicy(
+                                    QComboBox::AdjustToMinimumContentsLengthWithIcon);
+                        this->m_rightFileComboBox->setMinimumContentsLength(10);
+                        this->m_rightFileComboBox->setMinimumWidth(90);
+                        this->m_rightFileComboBox->setMaximumWidth(220);
+                        this->m_rightFileComboBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+                        // Ширина адаптивная: Qt берёт sizeHint в пределах 90..220
+                        // (см. setMinimumWidth/setMaximumWidth выше).
+                        this->m_rightFileComboBox->setStyleSheet(breezeComboStyleSheet());
 
                         // Закрытие активного файла в правой панели
                         this->m_btnRightCloseFile = new QToolButton(this->m_rightToolbarGroup);
@@ -1770,19 +2276,46 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         this->m_btnRightCloseFile->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
                         this->m_btnRightCloseFile->setToolTip(QStringLiteral("Закрыть файл в правой панели"));
                         this->m_btnRightCloseFile->setFixedSize(22, 22);
-                        this->m_btnRightCloseFile->setStyleSheet(closePaneButtonStyle);
-                        groupLayout->addWidget(this->m_btnRightCloseFile);
+                        // Выпуклая кнопка, как и левая ✕ файла: видна всегда,
+                        // с явным нажимом; в недоступном состоянии — серо-залитая.
+                        this->m_btnRightCloseFile->setStyleSheet(QStringLiteral(
+                            "QToolButton { border: 1px solid #cbd5e1; border-radius: 4px;"
+                            " background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                            " stop:0 #ffffff, stop:1 #e8edf3); }"
+                            "QToolButton:hover { border-color: #94a3b8;"
+                            " background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                            " stop:0 #ffffff, stop:1 #dde5ee); }"
+                            "QToolButton:pressed { border-color: #94a3b8;"
+                            " background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                            " stop:0 #d7dee7, stop:1 #c3ccd7);"
+                            " padding: 1px 0 0 1px; }"
+                            "QToolButton:disabled { border-color: #dbe3ec;"
+                            " background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+                            " stop:0 #f6f8fb, stop:1 #e6ebf2); }"));
 
-                        // Выбор метода/функции
+                        // ✕ закрывает файл ТОЛЬКО в правой панели: очищаем её редактор
+                        // и сбрасываем привязку к файлу, не трогая левую панель/документ
+                        // в стеке. Сам документ остаётся открытым слева.
+                        // Идём через общий диспетчер: он же проверяет, что шапка
+                        // активна (не приглушена) — иначе ✕ ничего не делает.
+                        connect(this->m_btnRightCloseFile, &QToolButton::clicked, this, [this]() {
+                            this->closePaneFileFor(this->m_rightToolbarGroup);
+                        });
+
+                        // Выбор метода/функции — такая же адаптивная ширина.
                         this->m_rightFuncComboBox = new QComboBox(this->m_rightToolbarGroup);
-                        this->m_rightFuncComboBox->setFixedWidth(180);
-                        groupLayout->addWidget(this->m_rightFuncComboBox);
+                        this->m_rightFuncComboBox->setSizeAdjustPolicy(
+                                    QComboBox::AdjustToMinimumContentsLengthWithIcon);
+                        this->m_rightFuncComboBox->setMinimumContentsLength(10);
+                        this->m_rightFuncComboBox->setMinimumWidth(90);
+                        this->m_rightFuncComboBox->setMaximumWidth(220);
+                        this->m_rightFuncComboBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+                        this->m_rightFuncComboBox->setStyleSheet(breezeComboStyleSheet());
 
-                        // Координаты правой каретки
-                        this->m_lblRightCursorPos = new QLabel(QStringLiteral("Стр 1, Кол 1"), this->m_rightToolbarGroup);
-                        this->m_lblRightCursorPos->setFont(QFont(QStringLiteral("JetBrains Mono"), 9));
-                        this->m_lblRightCursorPos->setStyleSheet(QStringLiteral("color: #475569; padding: 0 4px;"));
-                        groupLayout->addWidget(this->m_lblRightCursorPos);
+                        // Координаты правой каретки в шапке БОЛЬШЕ НЕ ПОКАЗЫВАЮТСЯ:
+                        // их вывели в единую метку статусбара (см. updateCursorPositionIndicator).
+                        // На месте прежнего лейбла в группы — горизонтальная распорка,
+                        // которая прижимает ✕ закрытия панели к правому краю.
 
                         // Кнопка закрытия ПРАВОЙ панели (с иконкой ✕)
                         this->m_btnCloseRightPane = new QToolButton(this->m_rightToolbarGroup);
@@ -1791,18 +2324,51 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         this->m_btnCloseRightPane->setToolTip(QStringLiteral("Закрыть правую панель редактора"));
                         this->m_btnCloseRightPane->setFixedSize(22, 22);
                         this->m_btnCloseRightPane->setStyleSheet(closePaneButtonStyle);
-                        groupLayout->addWidget(this->m_btnCloseRightPane);
 
-                        infoBarLayout->addWidget(this->m_rightToolbarGroup);
+                        // Фиксированный порядок детей в группе (слева направо):
+                        // Undo, Redo, файл, ✕ файла, функции, ✕ панели.
+                        // Между «функции» и «✕ панели» layoutRightToolbarGroup()
+                        // оставляет горизонтальную РАСПОРКУ (метка каретки убрана
+                        // в статусбар). Раскладку задаёт layoutRightToolbarGroup().
+                        this->m_rightGroupKids = {
+                            this->m_rightBtnUndo,
+                            this->m_rightBtnRedo,
+                            this->m_rightFileComboBox,
+                            this->m_btnRightCloseFile,
+                            this->m_rightFuncComboBox,
+                            this->m_btnCloseRightPane,
+                        };
+
+                        // ВАЖНО: группу НЕ добавляем в infoBarLayout строки.
+                        // Её положение задаёт layoutRightToolbarGroup() точными
+                        // координатами (левый край = стык панелей). Внутри
+                        // QHBoxLayout Qt перетирал бы эти координаты на каждом
+                        // пересчёте, и группа «уезжала» от стыка.
 
                         // Сигнал закрытия правой панели
                         connect(this->m_btnCloseRightPane, &QToolButton::clicked, this, [this]() {
+                            // Достаточно снять checked — обработчик toggled(false)
+                            // выполнит полный возврат в однопанельный режим.
                             this->btnSplitScreen->setChecked(false);
-                            this->btnSplitScreen->clicked(false);
                         });
                     }
+                    // Группа не участвует в макете строки: её положение задаёт
+                    // layoutRightToolbarGroup() (левый край = стык панелей),
+                    // поэтому политика — Preferred (ширина по содержимому).
                     this->m_rightToolbarGroup->setMinimumWidth(0);
                     this->m_rightToolbarGroup->setMaximumWidth(QWIDGETSIZE_MAX);
+                    this->m_rightToolbarGroup->setSizePolicy(QSizePolicy::Preferred,
+                                                             QSizePolicy::Fixed);
+                    // Непрозрачный фон в цвет строки: группа стоит ПОВЕРХ правой
+                    // части тулбара, и под ней остаются кнопки сплита/миникарты/
+                    // ИИ. Без своего фона их глифы просвечивают на метку каретки.
+                    {
+                        QPalette pal = ui->widget_3->palette();
+                        pal.setColor(QPalette::Window,
+                                     ui->widget_3->palette().color(QPalette::Window));
+                        this->m_rightToolbarGroup->setPalette(pal);
+                        this->m_rightToolbarGroup->setAutoFillBackground(true);
+                    }
                     this->m_rightToolbarGroup->setVisible(true);
 
                     // 6. Наполнение файлов и навигация для правого редактора
@@ -1845,6 +2411,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                             this->rightEditor->blockSignals(true);
                             this->rightEditor->setPlainText(content);
                             this->rightEditor->blockSignals(false);
+                            // Данные сворачивания не пришли по textChanged (сигналы
+                            // были заблокированы) — строим их явно, как в левой панели.
+                            this->rightEditor->updateFoldingData();
                             if (QTextDocument *rightDoc = this->rightEditor->document()) {
                                 // Сбрасываем флаг модификации, не глуша сигналы документа
                                 rightDoc->setModified(false);
@@ -1878,6 +2447,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                             // 6. Навигатор по функциям правой панели — символы этого файла
                             this->refreshFunctionNavigators();
+
+                            // 7. Сменился файл правой панели — пересчитываем diff
+                            //    (загрузка шла с blockSignals, textChanged не пришёл).
+                            this->scheduleSplitDiffRecompute();
                         }
                     });
 
@@ -1902,19 +2475,19 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         });
                     }
 
-                    // Отслеживание каретки правого редактора в унифицированном формате
+                    // Отслеживание каретки правого редактора — обновляет ЕДИНУЮ
+                    // метку координат в статусбаре (лейбл из шапки панели убран).
                     connect(this->rightEditor, &QPlainTextEdit::cursorPositionChanged, this, [this]() {
-                        if (!this->rightEditor || !this->m_lblRightCursorPos) return;
-                        QTextCursor cur = this->rightEditor->textCursor();
-                        this->m_lblRightCursorPos->setText(QString("Стр %1, Кол %2")
-                            .arg(cur.blockNumber() + 1)
-                            .arg(cur.columnNumber() + 1));
+                        this->updateCursorPositionIndicator();
                     });
 
                     emit this->m_rightFileComboBox->currentIndexChanged(this->m_rightFileComboBox->currentIndex());
 
                     // Навигатор по функциям правой панели наполняется сразу после первого файла
                     this->refreshFunctionNavigators();
+
+                    // Undo/Redo правой панели — по истории только что открытого файла.
+                    this->updateUndoRedoButtons();
 
                     // // 7. Строгое деление ширины 50 / 50
                     // ui->mainHorizontalSplitter->setStretchFactor(0, 1);
@@ -1969,9 +2542,26 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     // Отступы строки зависят от состава виджетов — пересчитываем
                     QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
 
+                    // Индикатор активной панели: после раскладки сплиттера
+                    // (левая панель по умолчанию активна — полоска слева).
+                    if (this->rightEditor) {
+                        this->m_activeEditor = nullptr;  // начальная активность — левая панель
+                    }
+                    QTimer::singleShot(0, this, [this]() { this->updateActivePaneIndicator(); });
+                    QTimer::singleShot(60, this, [this]() { this->updateActivePaneIndicator(); });
+
                     if (ui->search_panel && ui->search_panel->isVisible()) {
                         this->relocateSearchPanelToActiveEditor(false);
                     }
+
+                    // Раскладка сплита (1:1 / 1:2 / 2:1 / 2:2). Для 1:1 — прежний
+                    // одиночный rightEditor; для остальных схем — дочерние сплиттеры
+                    // с дополнительными панелями. Пролистывание подключается здесь же.
+                    this->syncSplitControlVisibility(true);
+                    this->applySplitLayout(this->m_splitLayout);
+                    this->updateScrollSyncState();
+                    // Первичный расчёт diff при включённой синхронизации.
+                    this->scheduleSplitDiffRecompute();
                 }
 
                 // -------------------------------------------------------------
@@ -1982,6 +2572,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     if (this->lblHardwareStatus)   this->lblHardwareStatus->setVisible(true);
                     if (this->lblDataCounter)      this->lblDataCounter->setVisible(true);
                     if (this->lblSessionIndicator) this->lblSessionIndicator->setVisible(true);
+
+                    // 1a. Возвращаем однопанельные кнопки тулбара (скрыты в сплите).
+                    if (this->btnMinimapToggle)    this->btnMinimapToggle->setVisible(true);
+                    if (this->btnAiMemoryToggle)   this->btnAiMemoryToggle->setVisible(true);
 
                     // 2. Возвращаем миникарту[cite: 133]
                     this->updateMinimapsVisibility(false);
@@ -2018,7 +2612,11 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         ui->search_panel->setParent(this);
                     }
 
-                    // 4. Очищаем правый редактор и его маркеры
+                    // 4. Очищаем правый редактор и его маркеры.
+                    // Сначала удаляем дочерние раскладки (сплиттеры + доп. панели),
+                    // иначе они держат rightEditor в дочерних сплиттерах и он
+                    // удалится «висящим» в чужом родителе.
+                    this->clearSplitLayoutWidgets();
                     if (this->rightEditor) {
                         if (m_activeEditor == this->rightEditor) {
                             m_activeEditor = nullptr;
@@ -2117,10 +2715,14 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                     // Возвращаемся к заголовку файла левой панели
                     this->syncActivePaneTitle();
+                    QTimer::singleShot(0, this, [this]() { this->updateActivePaneIndicator(); });
 
                     // Пересчитываем отступы строки: состав виджетов изменился
                     QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
 
+                    // Кнопки управления сплитом остаются видимыми и в однопанельном
+                    // режиме (из него выбирается раскладка и включается прокрутка).
+                    this->syncSplitControlVisibility(false);
                 }
             });
 
@@ -2153,13 +2755,18 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         customMenuBar->setStyleSheet(
                     "QMenuBar {"
                     "   background-color: #eff0f1 !important;" // Наш светлый цвет
-                    // Тонкая линия-разделитель между шапкой окна и файловым меню
+                    // Обе линии-разделителя (над меню и под ним) рисуют отдельные
+                    // 1px-виджеты в topLayout. Рамку самому менюбару не даём:
+                    // QMenuBar рисует пункты на всю высоту, и фон ::item:selected
+                    // перекрывает border-top — линия под шапкой окна «исчезала».
                     "   border: none !important;"
-                    "   border-top: 1px solid #bcbebf !important;"
                     "}"
                     "QMenuBar::item {"
                     "   background: transparent !important;"
                     "   color: #232629 !important;"            // Темный читаемый текст
+                    // Центрируем пункт по высоте панели.
+                    "   padding: 3px 10px;"
+                    "   margin-top: 2px;"
                     "}"
                     "QMenuBar::item:selected {"                 // Ховер при наведении мыши
                     "   background-color: #e4e5e6 !important;"
@@ -2378,39 +2985,95 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     helpMenu->addAction(ui->action_help);
     helpMenu->addAction(ui->aboutProgram);
 
-    // 6. Собираем элементы в ИДЕАЛЬНОМ вертикальном порядке (Шапка -> Menu -> Файлы)
-    topLayout->addWidget(ui->customTitleBarPanel); // 1. Самый верх приложения
-    topLayout->addWidget(customMenuBar);           // 2. Строго под шапкой
-    if (ui->widget_3)
+    // 6. Строки верхнего стека собираются одним списком ниже (topRows):
+    //    шапка -> линия -> меню -> линия -> панель комбо -> линия.
+    // ---- Тонкие линии-разделители ----
+    // Рисуются отдельными 1px-виджетами, а НЕ QSS-рамкой менюбара: фон выделенного
+    // пункта (::item:selected) перекрывал border-top, и линия «исчезала».
+    //
+    // Заливку делаем вручную в paintEvent: topWrapper накатывает
+    // `QWidget { background-color: #eff0f1 !important; }`, который перебивает и
+    // палитру, и autoFillBackground — сепаратор сливался с фоном.
+    class SolidLineWidget : public QWidget
     {
-        topLayout->addWidget(ui->widget_3);       // 3. Строго под меню
+    public:
+        SolidLineWidget(QWidget *parent, const QColor &color)
+            : QWidget(parent), m_color(color)
+        {
+            setAttribute(Qt::WA_StyledBackground, false);
+            setAttribute(Qt::WA_NoSystemBackground, true);
+            setAttribute(Qt::WA_OpaquePaintEvent, false);
+            setAutoFillBackground(false);
+            setContentsMargins(0, 0, 0, 0);
+            setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        }
+    protected:
+        void paintEvent(QPaintEvent *) override
+        {
+            QPainter p(this);
+            p.fillRect(rect(), m_color);
+        }
+    private:
+        QColor m_color;
+    };
+
+    auto makeSeparator = [topWrapper](const QString &objectName) -> QWidget*
+    {
+        QWidget *sep = new SolidLineWidget(topWrapper, QColor(0xa8, 0xad, 0xb2));
+        sep->setObjectName(objectName);
+        sep->setFixedHeight(1);
+        sep->setMinimumHeight(1);
+        sep->setMaximumHeight(1);
+        sep->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        return sep;
+    };
+
+    // Порядок сверху вниз: шапка → линия → меню → линия → панель комбо → линия.
+    QList<QWidget *> topRows;
+    topRows << ui->customTitleBarPanel
+            << makeSeparator(QStringLiteral("titleMenuSeparator"))
+            << customMenuBar;
+    if (ui->widget_3) {
+        // Нижняя граница панели — отдельный 1px-виджет: в paintEvent самой панели
+        // линия ляжет ПОД дочерние комбобоксы (фон панели рисуется первым).
+        topRows << makeSeparator(QStringLiteral("menuRowSeparator"))
+                << ui->widget_3
+                << makeSeparator(QStringLiteral("comboRowSeparator"));
     }
+    for (QWidget *row : std::as_const(topRows)) {
+        if (row) topLayout->addWidget(row);
+    }
+    // QToolBarLayout размещает topWrapper, но вложенный QVBoxLayout сам не
+    // активируется (geometry = 0x0), и строки остаются в точке (0,0) —
+    // панели наезжают друг на друга, нижняя полоса обрезается. Раскладываем явно.
+    topLayout->activate();
 
     // Убеждаемся, что сигналы подключены к нашей новой функции отступов
     connect(ui->leftDockWidget, &QDockWidget::visibilityChanged, this, [this](bool visible) {
         Q_UNUSED(visible);
         this->updateWidget3Padding();
+        this->updateStatusBarButtonsGeometry();
     });
 
     // =========================================================================
     // ОПТИМИЗАЦИЯ И УМЕНЬШЕНИЕ ВЫСОТЫ ВЕРХНЕГО БАРА
     // =========================================================================
-    // 1. Все три панели верхнего бара — единой высоты 34px.
+    // 1. Высоты трёх панелей (масштаб Qt Creator): шапка 30, меню 26, комбо 30.
     if (ui->customTitleBarPanel) {
-        ui->customTitleBarPanel->setFixedHeight(34);
+        ui->customTitleBarPanel->setFixedHeight(kTitleBarH);
     }
 
-    // 2. Высота строки меню Файл, Правка — тоже 34px.
+    // 2. Строка меню Файл, Правка.
     if (customMenuBar) {
-        customMenuBar->setFixedHeight(34);
+        customMenuBar->setFixedHeight(kMenuBarH);
     }
 
     // 3. Если widget_3 (панель чипов) пустует или временно не нужен,
     // мы жестко сжимаем его высоту до нуля, либо выставляем компактные 25px!
     if (ui->widget_3)
     {
-        // Высота панели комбобоксов — 34px, как у двух остальных панелей.
-        ui->widget_3->setFixedHeight(34);
+        // Высота панели комбобоксов — компактная, как у Qt Creator.
+        ui->widget_3->setFixedHeight(kWidget3H);
 
         // Горизонтально строка должна свободно сжиматься: иначе её минимальная
         // ширина (fileComboBox + comboDevice + кнопки сплита с жёсткими width)
@@ -2422,30 +3085,35 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         ui->widget_3->setAttribute(Qt::WA_StyledBackground, true);
 
         // 2. Жестко красим подложку в #eff0f1 и задаем тонкую линию-разделитель
-        //    сверху — между файловым меню и панелью комбобоксов.
+        //    СНИЗУ (между панелью комбобоксов и рабочей областью).
+        //    Нижнюю линию дополнительно рисует eventFilter (Paint): QSS border-bottom
+        //    в этой сборке не отрисовывается под Breeze/QSS-стилем.
+        //    Высоту панели QSS НЕ задаёт: единственный источник правды — kWidget3H
+        //    (иначе min-height из глобальной темы раздувал панель до 34px и низ срезался).
         ui->widget_3->setStyleSheet(
                     "QWidget#widget_3 {"
-                    "   background-color: #eff0f1 !important;"
-                    "   border: none !important;"
-                    "   border-top: 1px solid #bcbebf !important;"
-                    "   margin: 0px !important;"
-                    "   padding: 0px !important;"
+                    "   background-color: #eff0f1;"
+                    "   border: none;"
+                    "   margin: 0px;"
+                    "   padding: 0px;"
                     "}"
                     );
     }
 
-    // 4. ЖЕСТКИЙ ФИНАЛЬНЫЙ РАСЧЕТ И ФИКСАЦИЯ ВЫСОТЫ ВСЕГО ТУЛБАРА
-    // Вместо старых 100 пикселей задаем строго 53 пикселя (28 шапка + 25 меню)!
-    // Если widget_3 равен 25px, то итоговая высота будет 28 + 25 + 25 = 78px.
-    int finalTargetHeight = 85;
-    if (ui->widget_3 && ui->widget_3->height() > 0)
-    {
-        finalTargetHeight += ui->widget_3->height();
+    // 4. Итоговая высота контейнера:
+    //    wrapper (topWrapper) — это ровно сумма трёх панелей + 2 линии-разделителя.
+    //    Тулбар получает ровно ту же высоту, что и wrapper, и жесткие min/max:
+    //    иначе QToolBarLayout добавляет свой chrome (PM_ToolBarFrameWidth /
+    //    ItemMargin / Extension) и растягивает тулбар до 98px при контенте 86px —
+    //    под панелью комбо появляется вторая, «пустая» линия-ребро.
+    constexpr int kSeparatorsH = 3; // titleMenuSeparator + menuRowSeparator + comboRowSeparator
+    constexpr int kTopBarTotal = kTitleBarH + kMenuBarH + kWidget3H + kSeparatorsH; // 28+26+30+3 = 87
+    if (topWrapper) {
+        topWrapper->setFixedHeight(kTopBarTotal);                       // ровно сумма панелей
     }
-
-    topContainerBar->setFixedHeight(finalTargetHeight);
-
-
+    topContainerBar->setMinimumHeight(kTopBarTotal);
+    topContainerBar->setMaximumHeight(kTopBarTotal);
+    topContainerBar->setFixedHeight(kTopBarTotal);
     if (ui->customTitleBarPanel) {
         ui->customTitleBarPanel->setMouseTracking(true);
         ui->customTitleBarPanel->installEventFilter(this);
@@ -2461,15 +3129,18 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     // neuro_programm.cpp -> Внутри конструктора, где настраиваются комбобоксы
     if (ui->comboDevice) {
-        // 1. Ограничиваем ширину в разумных пределах (БЕЗ setFixedWidth: жёсткая
-        //    ширина не даёт строке сжиматься и вносит вклад в «выезд» окна за экран).
-        ui->comboDevice->setMinimumWidth(120);
-        ui->comboDevice->setMaximumWidth(220);
+        // 1. Ширина поля — АДАПТИВНАЯ: фактический min/max выставляет
+        //    layoutFileControls() (updateWidget3Padding) по доступному месту.
+        //    Здесь только снимаем жёсткий зажим maximumSize(90) из .ui.
+        ui->comboDevice->setMinimumWidth(90);
+        ui->comboDevice->setMaximumWidth(QWIDGETSIZE_MAX);
+        ui->comboDevice->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 
-        // 2. Ограничиваем ширину выпадающего списка (View), чтобы он не разъезжался от длинных имен функций
+        // 2. Выпадающий список не обрезает длинные имена функций.
         if (ui->comboDevice->view()) {
             ui->comboDevice->view()->setMinimumWidth(120);
-            ui->comboDevice->view()->setMaximumWidth(220);
+            ui->comboDevice->view()->setMaximumWidth(QWIDGETSIZE_MAX);
+            ui->comboDevice->view()->setTextElideMode(Qt::ElideNone);
         }
 
         // 3. Задаем режим эллайдинга (троеточия), если имя функции слишком длинное
@@ -2484,9 +3155,38 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     containerLayout->addWidget(topWrapper); // Теперь шапка сидит строго внутри контейнера
     topContainerBar->setLayout(containerLayout);
 
+    // QToolBar::setLayout() пересоздаёт свой QToolBarLayout и возвращает дефолтные
+    // отступы 4px со всех сторон — весь верхний стек уезжал вниз на 4px,
+    // а нижняя полоса комбо уходила под рабочую область. Обнуляем после setLayout.
+    if (QLayout *barLayout = topContainerBar->layout()) {
+        barLayout->setContentsMargins(0, 0, 0, 0);
+        barLayout->setSpacing(0);
+    }
+    topContainerBar->setContentsMargins(0, 0, 0, 0);
+
     // Сдвигаем виджеты сразу после старта, когда Qt отрисует геометрию дока
     QTimer::singleShot(100, this, &Neuro_programm::updateWidget3Padding);
     QTimer::singleShot(100, this, &Neuro_programm::updateWorkspaceSeparator);
+
+    // Тройка «файл / ✕ / функции» привязана к правому краю дока. Любое
+    // изменение его ширины (перетаскивание границы, смена размера окна)
+    // должно пересчитывать позицию — иначе элементы остаются на старом месте.
+    connect(ui->leftDockWidget, &QDockWidget::topLevelChanged, this, [this](bool) {
+        QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
+    });
+    // Ресайз дока и движение хэндла сплиттера ловим через фильтр событий:
+    // QDockWidget не имеет сигнала о смене размера.
+    ui->leftDockWidget->installEventFilter(this);
+    if (ui->leftDockWidget->widget()) {
+        ui->leftDockWidget->widget()->installEventFilter(this);
+    }
+    if (QWidget *central = this->centralWidget()) {
+        if (auto *hSplit = central->findChild<QSplitter*>(QStringLiteral("mainHorizontalSplitter"))) {
+            connect(hSplit, &QSplitter::splitterMoved, this, [this](int, int) {
+                QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
+            });
+        }
+    }
 
     if (ui->centralwidget) {
         ui->centralwidget->setAttribute(Qt::WA_StyledBackground, true);
@@ -2535,8 +3235,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         ui->customTitleBarPanel->layout()->setParent(nullptr);
     }
 
+    // Отступы от краёв окна задаёт макет (см. kTitleBarSideMargin): иконка
+    // приложения и кнопка закрытия не должны упираться в границу.
     QHBoxLayout *panelLayout = new QHBoxLayout(ui->customTitleBarPanel);
-    panelLayout->setContentsMargins(0, 0, 0, 0); // Нулевые отступы для плотного прилегания кнопок к краю
+    panelLayout->setContentsMargins(kTitleBarSideMargin, 0, kTitleBarSideMargin, 0);
     panelLayout->setSpacing(6);
 
     // 1. Создаем графический элемент для иконки приложения
@@ -2571,63 +3273,42 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // Правая симметричная пружина (надпись теперь строго по центру геометрии окна)
     panelLayout->addStretch();
 
-    // 9. Создаем кнопки управления окном (ИСПРАВЛЕНЫ бинарные символы)
-    QPushButton *btnMinimize = new QPushButton("—", this);
-    QPushButton *btnMaximize = new QPushButton("🗖", this);
-    QPushButton *btnClose    = new QPushButton("🗙", this);
+    // 9. Кнопки управления окном. Глифы рисует сама кнопка (TitleBarButton):
+    // текстовые символы «—/🗖/🗙» зависели от шрифта, и крестик закрытия
+    // съезжал с центра красной кнопки.
+    m_titleBarIcon = iconLabel;
+    iconLabel->installEventFilter(this);
 
-    QSize btnSize(28, 28);
-    btnMinimize->setFixedSize(btnSize);
-    btnMaximize->setFixedSize(btnSize);
-    btnClose->setFixedSize(btnSize);
+    TitleBarButton *btnMinimize = new TitleBarButton(TitleBarButton::Minimize, ui->customTitleBarPanel);
+    m_btnTitleMaximize = new TitleBarButton(TitleBarButton::Maximize, ui->customTitleBarPanel);
+    TitleBarButton *btnClose    = new TitleBarButton(TitleBarButton::Close, ui->customTitleBarPanel);
 
+    // Имена сохранены исторически (на них завязаны QSS и поиск по имени),
+    // но префикс btnTitle* отличает их от «закрыть файл/панель» в eventFilter.
     btnMinimize->setObjectName("btnMinimize");
-    btnMaximize->setObjectName("btnMaximize");
+    m_btnTitleMaximize->setObjectName("btnMaximize");
     btnClose->setObjectName("btnClose");
 
-    btnMinimize->setFlat(true);
-    btnMaximize->setFlat(true);
-    btnClose->setFlat(true);
+    btnMinimize->setToolTip(tr("Свернуть"));
+    m_btnTitleMaximize->setToolTip(tr("Развернуть"));
+    btnClose->setToolTip(tr("Закрыть"));
 
-    // Находим макет, который управляет элементами внутри вашей шапки
-    if (panelLayout) {
-        // Очищаем старые привязки и заставляем макет выравнивать всё строго по вертикальному центру!
-        //panelLayout->setAlignment(Qt::AlignVCenter);
-
-        // Убираем скрытые верхние/нижние зазоры самого макета шапки
-        panelLayout->setContentsMargins(10, 0, 10, 0); // 10px отступы по бокам, 0px сверху и снизу
-        panelLayout->setSpacing(6); // Расстояние между кнопками управления
-
-        // ... (код добавления надписи "PyTorch Studio" и Stretch-распорки) ...
-
-        // ПРАВИЛЬНОЕ ДОБАВЛЕНИЕ КНОПОК С ФЛАГОМ Qt::AlignVCenter:
-        // Флаг принудительно выровняет каждую кнопку ровно по середине высоты бара
-        if (btnMinimize) panelLayout->addWidget(btnMinimize, 0, Qt::AlignVCenter);
-        if (btnMaximize) panelLayout->addWidget(btnMaximize, 0, Qt::AlignVCenter);
-        if (btnClose)    panelLayout->addWidget(btnClose,    0, Qt::AlignVCenter);
-    }
+    panelLayout->addWidget(btnMinimize, 0, Qt::AlignVCenter);
+    panelLayout->addWidget(m_btnTitleMaximize, 0, Qt::AlignVCenter);
+    panelLayout->addWidget(btnClose, 0, Qt::AlignVCenter);
 
     // Логика сигналов для кнопок управления окном
-    if (btnMinimize)
+    connect(btnMinimize, &QPushButton::clicked, this, &Neuro_programm::showMinimized);
+    connect(btnClose, &QPushButton::clicked, this, &Neuro_programm::close);
+    connect(m_btn_titleMaximize(), &QAbstractButton::clicked, this, [this]()
     {
-        connect(btnMinimize, &QPushButton::clicked, this, &Neuro_programm::showMinimized);
-    }
-    if (btnClose)
-    {
-        connect(btnClose, &QPushButton::clicked, this, &Neuro_programm::close);
-    }
-    if (btnMaximize)
-    {
-        connect(btnMaximize, &QPushButton::clicked, this, [this]()
-                {
-            if (this->isMaximized())
-            {
-                this->showNormal();
-            } else {
-                this->showMaximized();
-            }
-        });
-    }
+        setWindowMaximizedState(!isMaximized());
+    });
+
+    // Двойной клик по самой кнопке не должен разворачивать окно (как в KDE).
+    btnMinimize->installEventFilter(this);
+    m_btnTitleMaximize->installEventFilter(this);
+    btnClose->installEventFilter(this);
 
     // Активируем трекинг мыши, чтобы пробить защиту QToolBar
     topContainerBar->setMouseTracking(true);
@@ -2658,18 +3339,38 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         QSplitter *mainHorizontalSplitter = new QSplitter(Qt::Horizontal, this);
         mainHorizontalSplitter->setObjectName("mainHorizontalSplitter");
 
-        // Убираем у него рамки, чтобы интерфейс выглядел монолитно в темной теме
+        // Сплиттер занимает всю площадь под шапкой, поэтому его заливка и
+        // «тёмный» хэндл перекрывали крайние пиксели доков: правая 1px-рамка
+        // левого дока и нижняя граница рабочей области срезались. Левый край
+        // окна — это сайдбар, правый — док/рабочая область: им фон не нужен.
         mainHorizontalSplitter->setStyleSheet(
-                    "QSplitter#mainHorizontalSplitter { border: none; background-color: #202225; }"
-                    "QSplitter#mainHorizontalSplitter::handle { background-color: #1a1c1e; width: 1px; }"
+                    "QSplitter#mainHorizontalSplitter { border: none; background: transparent; }"
+                    "QSplitter#mainHorizontalSplitter::handle { background: transparent; width: 0px; }"
                     );
-        mainHorizontalSplitter->setHandleWidth(1);
+        mainHorizontalSplitter->setHandleWidth(0);
+        mainHorizontalSplitter->setContentsMargins(0, 0, 0, 0);
 
         // 2. Внедряем левую панель кнопок (Она встает на экране ПЕРВОЙ, то есть КРАЙНЕЙ СЛЕВА)
         mainHorizontalSplitter->addWidget(leftSideBarContainer);
 
         // 3. Добавляем ваш готовый вертикальный сплиттер (код + терминал) в правую часть
         mainHorizontalSplitter->addWidget(mainVerticalSplitter);
+
+        // 3.1. Хэндл между сайдбаром и рабочей областью не нужен, но QSplitter
+        // пересчитывает handleWidth по стилю (PM_SplitterWidth == 4 под Fusion)
+        // при addWidget/setHandleWidth. Такие 4px крали место у правого края
+        // рабочей области (белая зона заканчивалась на 1361 при окне 1366),
+        // поэтому хэндл, созданный после addWidget, схлопываем здесь.
+        mainHorizontalSplitter->setHandleWidth(0);
+        for (int i = 0; i < mainHorizontalSplitter->count(); ++i) {
+            if (QWidget *h = mainHorizontalSplitter->handle(i)) {
+                h->setAttribute(Qt::WA_StyledBackground, true);
+                h->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+                h->setMinimumWidth(0);
+                h->setMaximumWidth(0);
+                h->setFixedWidth(0);
+            }
+        }
 
         // 4. Теперь именно горизонтальный сплиттер становится хозяином центра окна!
         this->setCentralWidget(mainHorizontalSplitter);
@@ -2752,7 +3453,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         leftSideBarContainer->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 
         if (leftSideBarContainer->layout()) {
-            leftSideBarContainer->layout()->setContentsMargins(0, 10, 0, 0);
+            // Верхний отступ задаётся только addSpacing(2) в самом макете:
+            // поздний (0, 10, 0, 0) здесь отрывал кнопки от верха панели.
+            leftSideBarContainer->layout()->setContentsMargins(0, 0, 0, 0);
         }
     }
 
@@ -2778,13 +3481,21 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     ui->search_panel->hide(); // Альтернатива: search->setVisible(false);
 
     // 1. Инициализируем глобальную переменную класса (без QPushButton* в начале!)
-    btnTerminal = new QPushButton("💻 Терминал", this);
+    btnTerminal = new QPushButton(QStringLiteral("1. Терминал"), this);
     btnTerminal->setObjectName("btnTerminal");
-    btnSearch = new QPushButton("🔍 Поиск по коду", this);
+    btnSearch = new QPushButton(QStringLiteral("2. Поиск по коду"), this);
     btnLogs = new QPushButton("📋 Панель быстрых команд", this);
     btnTogglePip = new QPushButton("🛠 Управление пакетами", this);
-    btnAIChat = new QPushButton("💬 ИИ-Ассистент", this);
+    btnAIChat = new QPushButton(QStringLiteral("3. ИИ-Ассистент"), this);
     btnStartDebug = new QPushButton("Запуск Debug", this);
+
+    // Кнопки «Панель быстрых команд», «Запуск Debug» и «Управление пакетами»
+    // убраны из статусбара по требованию UI. Объекты создаются (обработчики и
+    // внешние проверки продолжают компилироваться), но в статусбар не добавляются
+    // и скрыты навсегда.
+    btnLogs->hide();
+    btnStartDebug->hide();
+    btnTogglePip->hide();
 
     // // Привязываем кнопку отправки и клики по ссылкам-кнопкам
     QTextBrowser *safeChatLogPage24 = ui->centralwidget->findChild<QTextBrowser*>("chatLogWidget");
@@ -2828,7 +3539,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     btnSearch->setChecked(false);
     btnSearch->blockSignals(false);
 
-    btnTerminal->setStyleSheet("QPushButton { border: none; padding: 4px 12px; color: #ffffff; font-weight: bold; }");
+    // Стиль кнопки «Терминал» намеренно НЕ переопределяем локально:
+    // он наследуется из глобального QSS статусбара (QStatusBar QPushButton),
+    // ровно как у остальных кнопок («Поиск по коду», «Панель быстрых команд» и т.д.).
 
     // 2. Инициализируем левый усекаемый лог ошибок Jedi
     // statusLogLabel = new ElidedLabel(this);
@@ -2837,10 +3550,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // statusLogLabel->setMaximumWidth(400); // Ограничиваем максимальную ширину
     // statusLogLabel->setFullText("Jedi: Готов к работе");
 
-    // 3. Создаем расширяющуюся распорку-пружину по центру
-    QWidget *leftSpacer = new QWidget(this);
-    leftSpacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-
+    // 3. (Растягивающая распорка больше не нужна: кнопки статусбара живут
+    //    в собственном контейнере m_statusButtonsBar и позиционируются вручную,
+    //    выравниваясь по панели «Проекты и файлы».)
 
     btnTerminal->setMinimumSize(QSize(60, 25));
     btnSearch->setMinimumSize(QSize(60, 25));
@@ -2849,24 +3561,60 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     btnStartDebug->setMinimumSize(QSize(60, 25));
     btnTogglePip->setMinimumSize(QSize(60, 25));
 
-    // 5. Укладываем ВСЕ элементы в макет СЛЕВА НАПРАВО (в нормальном порядке!)
-    //ui->statusbar->addWidget(statusLogLabel, 0); // Самый левый элемент (Лог Jedi)
-    ui->statusbar->addWidget(leftSpacer, 0);
+    // Делаем статусбар выше, чтобы три кнопки были чётко видны и не «теснились».
+    if (ui->statusbar) {
+        ui->statusbar->setFixedHeight(34);
+    }
 
-    ui->statusbar->addPermanentWidget(btnTerminal, 0);
-    ui->statusbar->addPermanentWidget(btnSearch, 0);
-    ui->statusbar->addPermanentWidget(btnLogs, 0);
-    ui->statusbar->addPermanentWidget(btnAIChat, 0);
-    ui->statusbar->addPermanentWidget(btnStartDebug, 0);
-    ui->statusbar->addPermanentWidget(btnTogglePip, 0);
+    // 5. Укладываем кнопки в отдельную «полосу», которая стоит вплотную
+    //    СПРАВА от левой панели «Проекты и файлы» (см. updateStatusBarButtonsGeometry).
+    //    Полоса — прямой дочерний виджет QStatusBar и позиционируется вручную
+    //    (setGeometry) в resizeEvent/показе окна, поэтому в layout статусбара
+    //    не добавляется и не сдвигает временные сообщения showMessage().
+    m_statusButtonsBar = new QWidget(ui->statusbar);
+    m_statusButtonsBar->setObjectName("statusButtonsBar");
+    m_statusButtonsBar->setStyleSheet("QWidget#statusButtonsBar { background: transparent; }");
+    QHBoxLayout *sbButtonsLayout = new QHBoxLayout(m_statusButtonsBar);
+    // Правый отступ полосы — гарантированный зазор от текста метки координат
+    // до правого края окна. Держим его в геометрии layout, а не только в
+    // padding стиля: полоса тянется до самого края статусбара, и без этого
+    // поля текст упирается в край экрана.
+    sbButtonsLayout->setContentsMargins(0, 0, kStatusCursorRightMargin, 0);
+    sbButtonsLayout->setSpacing(2);
+    // Вертикальное центрирование сохраняем, но НЕ прижимаем всю полосу влево:
+    // иначе stretch не сработает и метка координат не уйдёт к правому краю.
+    sbButtonsLayout->setAlignment(Qt::AlignVCenter);
+
+    // Порядок: Терминал, Поиск по коду, ИИ-Ассистент (занял место «Панели быстрых команд»).
+    // «Панель быстрых команд», «Запуск Debug» и «Управление пакетами» из статусбара удалены.
+    sbButtonsLayout->addWidget(btnTerminal);
+    sbButtonsLayout->addWidget(btnSearch);
+    sbButtonsLayout->addWidget(btnAIChat);
+    // Распорка между «3. ИИ-Ассистент» и меткой координат у правого края.
+    sbButtonsLayout->addStretch(1);
+
+    // Координаты курсора — единая метка у правого края статусбара,
+    // независимо от того, активна левая или правая панель сплита.
+    // Зазор от края окна даёт поле layout полосы (kStatusCursorRightMargin).
+    m_statusCursorLabel = new QLabel(QStringLiteral("Стр 1, Кол 1"), m_statusButtonsBar);
+    m_statusCursorLabel->setObjectName(QStringLiteral("statusCursorPosLabel"));
+    m_statusCursorLabel->setFont(QFont(QStringLiteral("JetBrains Mono"), 9));
+    m_statusCursorLabel->setStyleSheet(QStringLiteral("color: #475569; padding: 0 6px;"));
+    m_statusCursorLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    sbButtonsLayout->addWidget(m_statusCursorLabel);
 
     //statusLogLabel->show();
     btnTerminal->show();
     btnSearch->show();
-    btnLogs->show();
     btnAIChat->show();
-    btnStartDebug->show();
-    btnTogglePip->show();
+    // Стартуем на экране-заглушке (JETBRAINS_PLACEHOLDER): документов нет,
+    // поэтому координаты курсора показывать нечего. Метка появится при
+    // открытии первого файла (см. updateCursorPositionIndicator).
+    m_statusCursorLabel->hide();
+
+    // Первичное выравнивание полосы по панели «Проекты и файлы»
+    // (окно ещё не разложено — повторим отложенно и в resizeEvent).
+    QTimer::singleShot(0, this, [this]() { this->updateStatusBarButtonsGeometry(); });
 
     // =========================================================================
     // ИСПРАВЛЕННАЯ СИСТЕМА КОННЕКТОВ СТАТУСБАРА (ЕДИНАЯ ЛОГИКА ИСКЛЮЧЕНИЯ)
@@ -2897,21 +3645,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             if (ui->search_panel) ui->search_panel->setVisible(false);
             if (ui->quickActionsList) ui->quickActionsList->setVisible(false);
 
-            // 3. Активируем панель через встроенный метод класса
-            if (panelOther) {
-                // Убираем любые лимиты ширины перед открытием
-                panelOther->setMinimumWidth(0);
-                panelOther->setMaximumWidth(16777215);
-
-                // Передаем управление в метод activateMode, который сам выставит
-                // нужные размеры (например, 400px) и переключит вкладку
-                panelOther->activateMode(panel_other::TerminalMode, this->mainVerticalSplitter);
-            }
-
-            // 4. Принудительно обновляем геометрию центрального виджета
-            if (ui && ui->centralwidget && ui->centralwidget->layout()) {
-                ui->centralwidget->layout()->activate();
-            }
+            // 3. Открываем панель строго фиксированной высоты (250 px) через единый хелпер.
+            //    Хелпер сначала раскладывает сплиттер и только потом показывает панель,
+            //    поэтому плейсхолдер не «дёргается» при открытии.
+            openBottomPanel(panel_other::TerminalMode, panel_other::kTerminalDefaultHeight);
         }
         else
         {
@@ -2921,14 +3658,13 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 panelOther->hide();
             }
 
-            // ВОЗВРАЩАЕМ ВЕСА НА МЕСТО: Верхний виджет забирает 100% высоты, нижний сжимается в 0
-            if (ui && ui->centralwidget && ui->centralwidget->layout()) {
-                QVBoxLayout *vLayout = qobject_cast<QVBoxLayout*>(ui->centralwidget->layout());
-                if (vLayout) {
-                    vLayout->setStretch(0, 1); // Стек расширяется на все окно
-                    vLayout->setStretch(1, 0); // Панель полностью схлопывается
-                }
-                ui->centralwidget->layout()->activate();
+            // Схлопываем нижнюю область сплиттера, отдавая 100% высоты редактору/плейсхолдеру
+            if (mainVerticalSplitter) {
+                int totalH = mainVerticalSplitter->height();
+                if (totalH <= 0) totalH = this->height();
+                if (totalH <= 0) totalH = 800;
+                mainVerticalSplitter->setSizes(QList<int>({totalH, 0}));
+                mainVerticalSplitter->update();
             }
         }
     });
@@ -3385,15 +4121,20 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         // =====================================================================
         // ИСПРАВЛЕННЫЙ CSS-КАСКАД: УБРАН BACKGROUND, БЛОКИРОВАВШИЙ ВЫДЕЛЕНИЕ QT
         // =====================================================================
+        // Рамка только справа и снизу: контент не получает лишних пикселей
+        // (кнопки и дерево упирались в неё правым краем), но граница с
+        // рабочей областью сохранена.
         ui->leftDockWidget->setStyleSheet(
                     "QDockWidget {"
-                    "   border: 1px solid #b0b0b0;"
+                    "   border: none;"
+                    "   border-right: 1px solid #bcbebf;"
                     "   padding: 0px !important;"
                     "   margin: 0px !important;"
                     "}"
                     "QDockWidget > QWidget {"
                     "   padding: 0px !important;"
                     "   margin: 0px !important;"
+                    "   border: none;"
                     "   background: #ffffff;"
                     "}"
                     // УДАЛЕН 'background: #ffffff;'! Оставляем только сброс рамок, чтобы оживить синий цвет
@@ -3447,7 +4188,7 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
             // Создаем чистый вертикальный контейнер для верхнего блока
             QVBoxLayout *projectLayout = new QVBoxLayout(ui->projectContainer);
-            projectLayout->setContentsMargins(6, 4, 6, 4);
+            projectLayout->setContentsMargins(6, 4, 8, 4);
             projectLayout->setSpacing(4);
 
             QLabel *lblProjectTitle = new QLabel(" Структура проекта", ui->projectContainer);
@@ -3470,7 +4211,7 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
             // Создаем чистый вертикальный контейнер для нижнего блока
             QVBoxLayout *openFilesLayout = new QVBoxLayout(ui->openFilesContainer);
-            openFilesLayout->setContentsMargins(6, 4, 6, 4);
+            openFilesLayout->setContentsMargins(6, 4, 8, 4);
             openFilesLayout->setSpacing(4);
 
             QLabel *lblFilesTitle = new QLabel(" Открытые документы", ui->openFilesContainer);
@@ -3701,14 +4442,17 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         }
     }
 
-    // 1. Срезаем внутренние отступы у самой панели, в которой лежат кнопки
+    // 1. Отступы шапки. Раньше здесь занулялись отступы макета, из-за чего
+    // иконка приложения и кнопка закрытия ставились вплотную к краям окна.
+    // Панель по краям не отступает (фон идёт до края), а макет даёт боковые
+    // отступы, чтобы элементы не касались границы окна.
     if (ui && ui->customTitleBarPanel) {
         ui->customTitleBarPanel->setContentsMargins(0, 0, 0, 0);
 
-        // Сбрасываем отступы макета внутри этой панели
         if (ui->customTitleBarPanel->layout()) {
-            ui->customTitleBarPanel->layout()->setContentsMargins(0, 0, 0, 0);
-            ui->customTitleBarPanel->layout()->setSpacing(2); // небольшой зазор между самими кнопками
+            ui->customTitleBarPanel->layout()->setContentsMargins(kTitleBarSideMargin, 0,
+                                                                 kTitleBarSideMargin, 0);
+            ui->customTitleBarPanel->layout()->setSpacing(6);
         }
     }
 
@@ -3748,6 +4492,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
     // Первично заполняем listWidget из конфигурационного файла при старте IDE
     this->updateProjectsListFromSettings();
+
+    // Кнопки-карточки проекта не должны упираться в правый край дока:
+    // даём им симметричную ширину, а лишнее место отдаём stretch-колонкам.
+    this->layoutProjectActionButtons();
 
     // =========================================================================
     // ОБЪЕДИНЕННЫЙ СТИЛЬ ДЛЯ projectListWidget (СИСТЕМНЫЙ СВЕТЛЫЙ + UX-ОТСТУПЫ)
@@ -3792,11 +4540,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         });
     }
 
-    if (ui->widget_3)
-    {
-        // Высота панели комбобоксов — 34px, как у двух остальных панелей.
-        ui->widget_3->setFixedHeight(34);
-    }
+    // Высота верхнего бара восстанавливается централизованно (см. relayoutTopBar):
+    // после наката глобального QSS панель комбо могла получить чужую min-height.
+    this->relayoutTopBar();
 
     // --- В КОНЦЕ КОНСТРУКТОРА В neuro_programm.cpp ---
     // --- ВНУТРИ КОНСТРУКТОРА В neuro_programm.cpp ---
@@ -4087,6 +4833,11 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                 btnAI->setMenu(aiMenu);
                 btnAI->setPopupMode(QToolButton::InstantPopup);
+
+                // Значок «есть выпадающий список» у правого края кнопки.
+                btnAI->setProperty("sidebarHasMenu", true);
+                btnAI->update(); // перерисовать шеврон сразу
+                btnAI->installEventFilter(this); // перестановка значка при ресайзе кнопки
 
                 connect(btnAI, &QToolButton::pressed, this, [btnAI]() {
                     if (btnAI && btnAI->menu()) btnAI->showMenu();
@@ -4890,6 +5641,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     }
     if (panelOther) {
         panelOther->setContentsMargins(0, 0, 0, 0);
+        // Тонкая вертикальная линия по левому краю нижней панели, чтобы она
+        // не сливалась с левой док-панелью «Проекты и файлы».
+        panelOther->setStyleSheet(
+            QStringLiteral("QWidget#panel_other { border-left: 1px solid #bcbebf; }"));
     }
 
     // 1. Скрываем виджет на уровне менеджмента слоев Qt
@@ -4906,6 +5661,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // Блокируем схлопывание кода в ноль, но разрешаем полностью прятать терминал
     mainVerticalSplitter->setCollapsible(0, false);
     mainVerticalSplitter->setCollapsible(1, true);
+
+    // Веса детей: редактор/плейсхолдер забирает излишки высоты (1), панель терминала
+    // держит свою фиксированную высоту (0). Без этого QSplitter отдаёт нижней панели
+    // всё свободное место, и она разворачивается на всю рабочую область.
+    mainVerticalSplitter->setStretchFactor(0, 1);
+    mainVerticalSplitter->setStretchFactor(1, 0);
 
     // =========================================================================
     // БЕТОНИРОВАНИЕ ПАЛИТРЫ ТЕРМИНАЛА logEdit (УГОЛЬНО-ЧЕРНЫЙ + ЗЕЛЕНЫЙ НЕОН)
@@ -5445,7 +6206,19 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         QObject::disconnect(actStartTrain, &QAction::triggered, nullptr, nullptr);
         connect(actStartTrain, &QAction::triggered, this, [this](bool checked) {
             QToolButton *btn = this->leftSideBarContainer ? this->leftSideBarContainer->findChild<QToolButton*>(QStringLiteral("Обучение")) : nullptr;
-            QLabel *lbl = btn ? btn->findChild<QLabel*>() : nullptr;
+            // Подпись кнопки рисует eventFilter из свойства sidebarCaption,
+            // поэтому "Stop"/"Обучение" переключаются через это свойство + update().
+            const auto setTrainCaption = [btn](const QString &text) {
+                if (!btn) return;
+                btn->setProperty("sidebarCaption", text);
+                btn->update();
+            };
+            // Иконку кнопки тоже рисует eventFilter: держим свойство в синхроне с экшеном.
+            const auto setTrainIcon = [btn](const QIcon &icon) {
+                if (!btn) return;
+                btn->setProperty("sidebarIcon", icon);
+                btn->update();
+            };
             qDebug() << ">>> [ТРИГГЕР] Кнопка Обучение нажата! checked =" << checked;
 
             if (checked) {
@@ -5524,7 +6297,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                 // Переключение иконки и текста кнопки на "Stop"
                 actStartTrain->setIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-stop.svg")));
-                if (lbl) lbl->setText(QStringLiteral("Stop"));
+                setTrainIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-stop.svg")));
+                setTrainCaption(QStringLiteral("Stop"));
 
                 // Настройка Chromium-окна перед стартом веб-серверов (белая палитра)
                 if (this->ui->tensorboardWebView) {
@@ -5952,7 +6726,7 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
 
                 // [ФИКС ЗАХВАТА]: Явно захватываем finishConnection и logEdit внутрь лямбды
                 finishConnection = connect(this->jupyterClient, &JupyterClient::executionFinished, this,
-                                           [this, lbl, logEdit](bool success) {
+                                           [this, setTrainCaption, setTrainIcon, logEdit](bool success) {
 
                     qDebug() << ">>> [MLOps ФИНИШ]: Истинный сигнал завершения принят. Статус:" << success;
 
@@ -5962,7 +6736,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                         actStartTrain->setChecked(false);
                         actStartTrain->setEnabled(true);
                         actStartTrain->setIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-stop.svg")));
-                        if (lbl) lbl->setText(QStringLiteral("Ошибка ИИ"));
+                        setTrainIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-stop.svg")));
+                        setTrainCaption(QStringLiteral("Ошибка ИИ"));
 
                         // [ФИКС ОЧЕРЕДИ]: Безопасно отключаем сигнал на выходе из аварии
                         if (finishConnection) QObject::disconnect(finishConnection);
@@ -5994,7 +6769,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                     actStartTrain->setChecked(false);
                     actStartTrain->setEnabled(true);
                     actStartTrain->setIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-start.svg")));
-                    if (lbl) lbl->setText(QStringLiteral("Обучение"));
+                    setTrainIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-start.svg")));
+                    setTrainCaption(QStringLiteral("Обучение"));
                     if (this->ui->tensorboardWebView) this->ui->tensorboardWebView->reload();
 
                     // Отправка DBus-уведомления в операционную систему Linux
@@ -6084,7 +6860,9 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 // ЧАСТЬ 6: ВЕТКА ЭКСТРЕННОЙ ОСТАНОВКИ (ВЫКЛЮЧЕНИЕ КНОПКИ КЛИКОМ STOP)
                 // =========================================================================
                 actStartTrain->setIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-start.svg")));
-                if (lbl) lbl->setText(QStringLiteral("Обучение"));
+                setTrainIcon(QIcon(QStringLiteral(":/Data/system_icons/media-playback-start.svg")));
+                setTrainCaption(QStringLiteral("Обучение"));
+                btn->update(); // перерисовать иконку-треугольник из свойства sidebarIcon
 
                 if (this->jupyterServer) {
                     this->jupyterServer->stopServer();
@@ -6417,8 +7195,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     }
 
     if (ui && ui->customTitleBarPanel) {
-        // Сдвигаем панель кнопок на 1 пиксель вверх и расширяем, чтобы перекрыть блик
-        ui->customTitleBarPanel->setContentsMargins(0, -1, -1, 0);
+        // Отступы шапки — строго нулевые. Прежний трюк (0,-1,-1,0) «сдвигал панель
+        // на 1px вверх, чтобы перекрыть блик», из-за чего линия-разделитель
+        // titleMenuSeparator съезжала и не была видна под шапкой.
+        ui->customTitleBarPanel->setContentsMargins(0, 0, 0, 0);
     }
 
     // =========================================================================
@@ -6599,7 +7379,12 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         qWarning() << "[Neuro_programm] ui->openProgectSpisok не найден в скомпилированном ui_neuro_programm.h";
     }
 
-    connect(ui->btnCloseFile, &QPushButton::clicked, this, &Neuro_programm::onCloseFileButtonClicked);
+    connect(ui->btnCloseFile, &QPushButton::clicked, this, [this]() {
+        // ✕ левой шапки закрывает файл ЛЕВОЙ панели; в сплите при
+        // приглушённой (неактивной) шапке кнопка disabled, диспетчер
+        // дополнительно проверяет это же условие.
+        this->closePaneFileFor(this->m_fileControlsGroup);
+    });
 
     // ============================================================================
     // СИНХРОНИЗАЦИЯ КЛИКОВ: ОДИНАКОВОЕ ПОВЕДЕНИЕ СПИСКА И КОМБОБОКСА
@@ -6782,6 +7567,10 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
                 }
                 // Заголовок окна и выделение в «Открытые документы» следуют за активной панелью сплита
                 this->syncActivePaneTitle();
+                // Доступность Undo/Redo — по истории только что активированного редактора
+                this->updateUndoRedoButtons();
+                // Координаты курсора в статусбаре — по активной панели
+                this->updateCursorPositionIndicator();
             }
         }
     });
@@ -6811,6 +7600,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         });
     }
 
+    // Кнопка статуса проблем удалена из статусбара; connect пропускаем.
+    if (m_statusErrorBtn) {
     connect(m_statusErrorBtn, &QPushButton::clicked, this, [this]() {
         if (!panelOther || !mainVerticalSplitter) return;
 
@@ -6852,23 +7643,36 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
             mainVerticalSplitter->setSizes({editorH, panelH});
         }
     });
+    } // if (m_statusErrorBtn)
 }
 
 void Neuro_programm::updateSplitButtonActivity()
 {
+    if (!isUiAlive()) return;
     if (!ui->fileComboBox || !this->btnSplitScreen) return;
 
-    // 1. Проверяем наличие открытых файлов в центральном стеке
+    // 1. Проверяем наличие открытых файлов в центральном стеке.
+    //    Считаем страницы, в которых реально есть редактор кода (CodeEditor),
+    //    а не по «магическим» индексам 0/1 — раньше при сдвиге индексов
+    //    (плейсхолдер/сервисные экраны) файловая страница попадала под
+    //    исключение и счётчик занижался, из-за чего кнопка сплита оставалась
+    //    заблокированной при двух открытых файлах.
     int openedFileCount = 0;
-    int placeholderIndex = this->property("placeholderIndex").toInt();
     if (ui->centralStackedWidget) {
         for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
-            // Исключаем сервисные экраны (0, 1) и заглушку шорткатов
-            if (i != 0 && i != 1 && i != placeholderIndex) {
-                QWidget *w = ui->centralStackedWidget->widget(i);
-                if (w && !w->objectName().isEmpty()) {
-                    openedFileCount++;
-                }
+            QWidget *w = ui->centralStackedWidget->widget(i);
+            if (!w || w->objectName().isEmpty()) continue;
+            // Сервисные/служебные страницы — пропускаем.
+            const QString on = w->objectName();
+            if (on == QStringLiteral("MAIN_SCREEN")
+                    || on == QStringLiteral("AI_CHAT_SCREEN")
+                    || on == QStringLiteral("JETBRAINS_PLACEHOLDER")
+                    || on.startsWith(QStringLiteral("STACK_SPACER"))) {
+                continue;
+            }
+            // Настоящий файл = страница с CodeEditor.
+            if (w->findChild<CodeEditor*>() != nullptr) {
+                openedFileCount++;
             }
         }
     }
@@ -6900,13 +7704,57 @@ void Neuro_programm::updateSplitButtonActivity()
 
     // Если условия нарушены, а сплит был открыт — схлопываем
     if (!canSplit && this->btnSplitScreen->isChecked()) {
+        // setChecked(false) вызовет toggled(false) → полный возврат в однопанельный режим.
         this->btnSplitScreen->setChecked(false);
-        this->btnSplitScreen->clicked(false);
     }
 }
 
 Neuro_programm::~Neuro_programm()
 {
+    // Первым делом гасим все отложенные UI-слоты: QTimer::singleShot(..., this)
+    // может сработать уже после delete ui (окно удаляется через deleteLater, а
+    // очередь событий ещё крутится) — именно это давало SEGV в
+    // updateWidget3Padding при выходе со включённым сплитом.
+    m_shuttingDown = true;
+
+    // Гасим отложенный пересчёт diff панелей сплита: таймер и его слот могут
+    // прийти уже после разрушения редакторов/документов (SEGV при закрытии).
+    if (m_diffDebounceTimer) {
+        m_diffDebounceTimer->stop();
+        disconnect(m_diffDebounceTimer, nullptr, this, nullptr);
+    }
+
+    // =========================================================================
+    // ОТКЛЮЧАЕМ ВСЕ НАШИ КОННЕКТЫ ОТ РЕДАКТОРОВ ДО ИХ УНИЧТОЖЕНИЯ
+    // =========================================================================
+    // Ниже `delete ui` уничтожает `rightEditor` и доп. панели сплита. Qt при
+    // этом эмитит QObject::destroyed(), а ресивером лямбд выступает `this`
+    // (например, чистка маркеров в updateOverviewMarkers), чьи члены
+    // (QHash/QSet контейнеры) будут разрушены ПОСЛЕ `delete ui`, уже после
+    // тела деструктора. Обращение к ним из слота — SEGV при закрытии.
+    // Поэтому отрезаем сигналы от редакторов заранее.
+    if (!this->rightEditor.isNull()) {
+        disconnect(this->rightEditor.data(), nullptr, this, nullptr);
+    }
+    for (const QPointer<CodeEditor> &e : std::as_const(this->m_extraEditors)) {
+        if (!e.isNull()) disconnect(e.data(), nullptr, this, nullptr);
+    }
+    if (CodeEditor *left = this->getLeftPaneEditor()) {
+        disconnect(left, nullptr, this, nullptr);
+    }
+    // Редакторы остальных вкладок левого стека тоже могут сигналить destroyed.
+    if (ui && ui->centralStackedWidget) {
+        const QList<CodeEditor*> stackEditors =
+            ui->centralStackedWidget->findChildren<CodeEditor*>();
+        for (CodeEditor *ed : stackEditors) {
+            if (ed) disconnect(ed, nullptr, this, nullptr);
+        }
+    }
+
+    m_diffMarkers.clear();
+    m_lastLineDiff.clear();
+    m_splitDiffValid = false;
+
     m_searchMarkerLines.clear();
     m_selectionMarkerLines.clear();
 
@@ -7415,8 +8263,9 @@ void Neuro_programm::open_project(const QString &path)
     }
     // =========================================================================
 
-    // Фикс возврата кнопок статусбара (Оставляем без изменений)
-    QList<QPushButton*> statusBarButtons = { btnTerminal, btnSearch, btnLogs, btnAIChat, btnStartDebug, btnTogglePip };
+    // Фикс возврата кнопок статусбара: возвращаем ТОЛЬКО актуальные кнопки
+    // («Панель быстрых команд», «Запуск Debug» и «Управление пакетами» удалены из UI).
+    QList<QPushButton*> statusBarButtons = { btnTerminal, btnSearch, btnAIChat };
     for (QPushButton* btn : statusBarButtons) {
         if (btn) { btn->setVisible(true); btn->show(); }
     }
@@ -7641,7 +8490,6 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         QWidget *page = ui->centralStackedWidget->widget(i);
         if (page && page->objectName() == filePath) {
             ui->centralStackedWidget->setCurrentWidget(page);
-            if (ui && ui->cursorPosLabel) ui->cursorPosLabel->show();
             this->updateCursorPositionIndicator();
             CodeEditor *existingEditor = page->findChild<CodeEditor*>();
             if (existingEditor) {
@@ -7752,6 +8600,10 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
         }
         editor->blockSignals(false);
 
+        // Загрузка шла при заблокированных сигналах: пересчитываем данные
+        // сворачивания явно, иначе маркеры [+]/[-] не построены.
+        editor->updateFoldingData();
+
         // 3. Подключаем стандартные слоты
         connect(editor, &CodeEditor::textChanged, this, &Neuro_programm::onCurrentFileTextChanged);
         // Навигатор по функциям пересобирается с дебаунсом — чтобы новая def/class появилась в списке
@@ -7828,7 +8680,6 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
     }
 
     if (ui->btnCloseFile) ui->btnCloseFile->setEnabled(true);
-    if (ui && ui->cursorPosLabel) ui->cursorPosLabel->show();
     this->updateCursorPositionIndicator();
     if (editor) {
         editor->setFocus();
@@ -7998,6 +8849,8 @@ void Neuro_programm::onCloseCurrentFileClicked()
             ui->comboDevice->clear();
             ui->comboDevice->hide();
             ui->comboDevice->blockSignals(false);
+            // Навигатор скрыт — тройка стала уже: пересчитываем её позицию.
+            QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
         }
 
         // Нет открытых файлов: комбобокс и список «Открытые документы» остаются ПУСТЫМИ.
@@ -10371,8 +11224,158 @@ void Neuro_programm::showCompletionMenuInGuiThread(const QStringList &completion
     }
 }
 
+void Neuro_programm::setWindowMaximizedState(bool maximized)
+{
+    // В полноэкранном режиме сначала выходим из него, иначе showMaximized не
+    // меняет состояние, а окно остаётся во весь экран.
+    if (isFullScreen())
+        showNormal();
+
+    if (maximized)
+        showMaximized();
+    else
+        showNormal();
+
+    syncTitleBarMaximizeGlyph();
+}
+
+QAbstractButton *Neuro_programm::m_btn_titleMaximize() const
+{
+    return static_cast<QAbstractButton *>(m_btnTitleMaximize);
+}
+
+void Neuro_programm::syncTitleBarMaximizeGlyph()
+{
+    auto *btn = static_cast<TitleBarButton *>(m_btnTitleMaximize);
+    if (!btn)
+        return;
+    const bool restored = isMaximized() || isFullScreen();
+    btn->setGlyph(restored ? TitleBarButton::Restore : TitleBarButton::Maximize);
+    btn->setToolTip(restored ? tr("Восстановить") : tr("Развернуть"));
+}
+
 bool Neuro_programm::eventFilter(QObject *obj, QEvent *event)
 {
+    // --- РЕСАЙЗ ПАНЕЛЕЙ СПЛИТА: полоска индикатора активной панели ---
+    // Полоска — тонкий overlay сверху панели; при изменении ширины панели её
+    // нужно растягивать на всю ширину, иначе она «зависает» старой длины.
+    if (event->type() == QEvent::Resize && ui) {
+        QWidget *leftPane  = (ui->mainHorizontalSplitter && ui->mainHorizontalSplitter->count() > 0)
+                                 ? ui->mainHorizontalSplitter->widget(0) : nullptr;
+        if (m_accentLeft && obj == leftPane) {
+            auto *pan = static_cast<QWidget*>(obj);
+            m_accentLeft->setGeometry(0, 0, pan->width(), 3);
+            m_accentLeft->raise();
+        }
+        if (m_accentRight && obj == ui->widgetRightCharts) {
+            auto *pan = static_cast<QWidget*>(obj);
+            m_accentRight->setGeometry(0, 0, pan->width(), 3);
+            m_accentRight->raise();
+        }
+    }
+
+    // --- РЕСАЙЗ ЛЕВОГО ДОКА: пересчёт привязки тройки «файл / ✕ / функции» ---
+    // QDockWidget не сообщает о смене размера сигналом, а правый край дока —
+    // якорь строки. Пересчитываем через цикл событий, чтобы не ловить
+    // полусостояние во время перетаскивания границы.
+    if (ui && ui->leftDockWidget && event->type() == QEvent::Resize
+        && (obj == ui->leftDockWidget
+            || (ui->leftDockWidget->widget() && obj == ui->leftDockWidget->widget()))) {
+        if (m_fileControlsGroup) {
+            QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
+        }
+    }
+
+    // --- КНОПКИ ЛЕВОЙ ПАНЕЛИ: подложка, иконка, подпись и шеврон ---
+    // Штатный QToolButton под QStyleSheetStyle рисует содержимое своим путём и
+    // теряет иконку/обрезает подпись, поэтому кадр таких кнопок рисуется
+    // целиком нашим кодом (см. свойство sidebarIcon). Раскладка: иконка сверху,
+    // подпись под ней.
+    if (obj && obj->inherits("QToolButton")) {
+        auto *toolBtn = static_cast<QToolButton*>(obj);
+        const bool isSidebarButton = toolBtn->property("sidebarIcon").isValid();
+
+        if (isSidebarButton && event->type() == QEvent::Paint) {
+            const QRect r = toolBtn->rect();
+            const bool enabled = toolBtn->isEnabled();
+            const bool hovered = toolBtn->underMouse();
+            const bool checked = toolBtn->isChecked();
+
+            QPainter painter(toolBtn);
+            painter.setRenderHint(QPainter::Antialiasing, false);
+
+            // 1. Фон панели (кнопки прозрачные, панель светлая).
+            painter.fillRect(r, QColor(0xef, 0xf0, 0xf1));
+
+            // 2. Подложка: hover приоритетнее активного режима.
+            if (enabled && hovered) {
+                painter.fillRect(r, QColor(0xe4, 0xe5, 0xe6));
+            } else if (checked) {
+                painter.fillRect(r, kSidebarActiveBg);
+            }
+
+            // 3. Акцентная полоса активного режима — вдоль левого края кнопки.
+            if (checked) {
+                painter.fillRect(QRect(r.left(), r.top(), 3, r.height()), kSidebarActiveAccent);
+            }
+
+            // 4. Иконка — ВЕРХНЯЯ строка кнопки, по центру по горизонтали.
+            const QIcon icon = toolBtn->property("sidebarIcon").value<QIcon>();
+            QPixmap iconPm = icon.pixmap(QSize(kSidebarIconSize, kSidebarIconSize),
+                                         enabled ? QIcon::Normal : QIcon::Disabled);
+            if (iconPm.isNull()) {
+                iconPm = icon.pixmap(QSize(kSidebarIconSize, kSidebarIconSize), QIcon::Active);
+            }
+            if (!iconPm.isNull()) {
+                painter.drawPixmap(QRect((r.width() - kSidebarIconSize) / 2, kSidebarIconTop,
+                                         kSidebarIconSize, kSidebarIconSize), iconPm);
+            }
+
+            // 5. Подпись — ПОД иконкой, по центру кнопки.
+            const QString caption = toolBtn->property("sidebarCaption").toString();
+            if (!caption.isEmpty()) {
+                QFont captionFont = toolBtn->font();
+                captionFont.setPixelSize(9);
+                captionFont.setBold(true);
+                painter.setFont(captionFont);
+                painter.setPen(enabled ? QColor(0x23, 0x26, 0x29) : QColor(0x9a, 0x9d, 0x9f));
+                const int captionRight = r.width();
+                const QRect captionRect(2, kSidebarCaptionTop, captionRight - 4, kSidebarCaptionH);
+                painter.drawText(captionRect, Qt::AlignHCenter | Qt::AlignVCenter,
+                                 painter.fontMetrics().elidedText(caption, Qt::ElideRight,
+                                                                  captionRect.width()));
+            }
+
+            // 6. Шеврон выпадающего списка: по центру иконки у правого края.
+            if (toolBtn->property("sidebarHasMenu").toBool()) {
+                const int badgeSide = 8;
+                const int rightInset = 4;
+                const QPixmap chevron = makeSidebarChevron(badgeSide, toolBtn->devicePixelRatioF(),
+                                                           enabled ? kSidebarChevronColor
+                                                                   : QColor(0xa8, 0xac, 0xae));
+                painter.drawPixmap(QRect(r.width() - badgeSide - rightInset,
+                                         kSidebarIconTop + (kSidebarIconSize - badgeSide) / 2,
+                                         badgeSide, badgeSide), chevron);
+            }
+
+            painter.end();
+            return true; // кадр полностью наш
+        }
+
+        if (isSidebarButton && (event->type() == QEvent::Enter || event->type() == QEvent::Leave
+                                || event->type() == QEvent::Resize || event->type() == QEvent::EnabledChange
+                                || event->type() == QEvent::StyleChange || event->type() == QEvent::PaletteChange)) {
+            toolBtn->update();
+        }
+    }
+
+    // --- КНОПКИ ШАПКИ: их нажатия не перехватываем ---
+    // Двойной/одиночный клик по кнопке — обычное поведение QPushButton;
+    // разворот/перемещение выполняется только для пустой области шапки.
+    if (obj == btnMinimize || obj == m_btnTitleMaximize
+        || (obj && obj->objectName().startsWith(QLatin1String("btnTitle")))) {
+        return QMainWindow::eventFilter(obj, event);
+    }
     // --- ПЕРЕХВАТ ENTER В ПОЛЕ ВВОДА ЧАТА ---
     if (obj == ui->inputChatText && event->type() == QEvent::KeyPress) {
         auto *keyEvent = static_cast<QKeyEvent*>(event);
@@ -10390,7 +11393,7 @@ bool Neuro_programm::eventFilter(QObject *obj, QEvent *event)
             return true; // Блокируем вставку символа перевода строки
         }
     }
-    \
+
     // =========================================================================
     // СУПЕР-ЗАЩИТА ОТ УГОНА ENTER: Проверяем, откуда прилетел клик клавиатуры
     // =========================================================================
@@ -10409,109 +11412,45 @@ bool Neuro_programm::eventFilter(QObject *obj, QEvent *event)
         }
     }
 
-    static QPoint dragStartPos;
-    static bool isDraggingTitle = false;
-
-    if (event->type() == QEvent::Wheel) {
-        return QMainWindow::eventFilter(obj, event);
-    }
-
-    // Игнорируем клики по кнопкам управления и менюбару, чтобы не ломать их нажатия
-    QString className = obj->metaObject()->className();
-    if (className == "QPushButton" || className == "QMenuBar" || className == "QComboBox" ||
-            obj->objectName() == "btnMinimize" || obj->objectName() == "btnMaximize" || obj->objectName() == "btnClose")
-    {
-        return QMainWindow::eventFilter(obj, event);
-    }
-
     // =========================================================================
-    // БЛОК 1: АСИНХРОННОЕ СИСТЕМНОЕ ПЕРЕТАСКИВАНИЕ + ДВОЙНОЙ КЛИК (DEBBUG FIXED)
+    // КАСТОМНАЯ ШАПКА: системное перетаскивание, двойной клик, СКМ, ПКМ
     // =========================================================================
-
-    // 1. АППАРАТНЫЙ ПЕРЕХВАТ ДВОЙНОГО ЩЕЛЧКА ЛКМ (Сворачивание в Normal <-> Maximized)
-    if (event->type() == QEvent::MouseButtonDblClick)
+    // Поведение берётся только у самой шапки (customTitleBarPanel), заголовка
+    // окна и панели-обёртки, лежащей между тулбаром и шапкой. Раньше зона
+    // проверялась как «y <= 100» от всего окна: перемещение захватывалось и
+    // над меню/комбо, а заголовки доков попадали под двойной клик разворота.
     {
-        QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
-        if (mouseEvent->button() == Qt::LeftButton)
-        {
-            QPoint windowLocalPos = this->mapFromGlobal(QCursor::pos());
-            if (windowLocalPos.y() >= 0 && windowLocalPos.y() <= 100)
-            {
-                // Не трогаем состояние окна, пока идёт переход maximize/normal:
-                // именно такие вмешательства дают «сжатие влево» и полосу справа.
-                if (m_geometryTransition) { event->accept(); return true; }
-                if (this->isMaximized()) {
-                    this->showNormal();   // Сжимаем обратно в оконный режим
-                } else {
-                    this->showMaximized(); // Разворачиваем на весь экран
-                }
+        QWidget *titlePanel = ui->customTitleBarPanel;
+        QWidget *wrapper   = titlePanel ? titlePanel->parentWidget() : nullptr;
+        // Дети шапки (заголовок, иконка, пустые QSpacerItem) не должны её
+        // перекрывать: событие всплывает до шапки лишь после отказа ребёнка.
+        const bool isTitleArea = (obj == titlePanel)
+                || (titleLabel && obj == titleLabel)
+                || (m_titleBarIcon && obj == m_titleBarIcon)
+                || (wrapper && obj == wrapper);
+
+        if (isTitleArea && (event->type() == QEvent::MouseButtonDblClick
+                            || event->type() == QEvent::MouseButtonPress
+                            || event->type() == QEvent::MouseMove
+                            || event->type() == QEvent::MouseButtonRelease)) {
+            QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
+
+            // Переход maximize/normal идёт своим ходом: вмешиваться в геометрию
+            // в этот момент нельзя (даёт «сжатие влево» и полосу справа).
+            if (m_geometryTransition
+                && (event->type() == QEvent::MouseButtonDblClick
+                    || event->type() == QEvent::MouseButtonPress)) {
                 event->accept();
-                return true; // Поглощаем событие двойного клика
-            }
-        }
-    }
-
-    // 2. БЕЗОПАСНЫЙ ПРОБРОС ПЕРЕТАСКИВАНИЯ В ЯДРО LINUX (ПРИ НАЖАТИИ ЛКМ)
-    // 2. БЕЗОПАСНЫЙ ПРОБРОС ПЕРЕТАСКИВАНИЯ В ЯДРО LINUX (НАЖАТИЕ + ПЕРЕМЕЩЕНИЕ)
-    else if (event->type() == QEvent::MouseButtonPress)
-    {
-        QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
-        if (mouseEvent->button() == Qt::LeftButton)
-        {
-            QPoint windowLocalPos = this->mapFromGlobal(QCursor::pos());
-            // Проверяем нажатие в нашей 100-пиксельной верхней зоне шапки
-            if (windowLocalPos.y() >= 0 && windowLocalPos.y() <= 100)
-            {
-                // Запоминаем локальную точку клика для ручного сдвига развернутого окна
-                dragStartPos = mouseEvent->pos();
-                isDraggingTitle = true;
-            }
-        }
-    }
-    else if (event->type() == QEvent::MouseMove)
-    {
-        QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
-        if (isDraggingTitle && (mouseEvent->buttons() & Qt::LeftButton))
-        {
-            // КРИТИЧЕСКИЙ ФИКС ДЛЯ РАЗВЕРНУТОГО ОКНА:
-            if (this->isMaximized())
-            {
-                // Считаем пропорцию клика по горизонтали, чтобы окно не прыгало краем
-                double relativeX = static_cast<double>(mouseEvent->globalPosition().x()) / this->width();
-
-                // Сбрасываем окно из полноэкранного режима в нормальный оконный
-                this->showNormal();
-
-                // Вычисляем новые координаты окна, чтобы курсор остался ровно под мышкой
-                int newX = mouseEvent->globalPosition().x() - (this->width() * relativeX);
-                int newY = mouseEvent->globalPosition().y() - dragStartPos.y();
-                this->move(newX, newY);
-
-                // Корректируем точку захвата под геометрию уже нормального окна
-                dragStartPos = QPoint(this->width() * relativeX, dragStartPos.y());
                 return true;
             }
 
-            // Если окно уже в нормальном режиме — передаем управление менеджеру окон Linux (KWin)
-            if (this->windowHandle())
-            {
-                isDraggingTitle = false; // Системный вызов сам завершит перемещение
-
-                // ХАК ДЛЯ ОТЛАДКИ (Снимает Deadlock в GDB)
-                QMouseEvent releaseEvent(QEvent::MouseButtonRelease, mouseEvent->position(),
-                                         mouseEvent->globalPosition(), Qt::LeftButton,
-                                         Qt::NoButton, mouseEvent->modifiers());
-                QCoreApplication::sendEvent(obj, &releaseEvent);
-
-                this->windowHandle()->startSystemMove();
+            if (handleTitleBarMouse(this, obj, mouseEvent)) {
+                event->accept();
                 return true;
             }
         }
     }
-    else if (event->type() == QEvent::MouseButtonRelease)
-    {
-        isDraggingTitle = false;
-    }
+
 
 
 
@@ -11207,16 +12146,18 @@ void Neuro_programm::applyGlobalFonts()
             "/* Базовый шрифт */"
             "QWidget { font-family: 'Segoe UI', Arial, sans-serif; }"
 
-            "/* Монолитное оформление вашей желтой панели ui->widget_3 */"
+            "/* Монолитное оформление панели ui->widget_3 */"
+            // Высота панели задаётся ТОЛЬКО в C++ (kWidget3H, см. конструктор).
+            // min-height/max-height здесь раздували панель до 34px при неизменной
+            // высоте контейнера (85px) — низ панели комбобоксов обрезался.
+            // Верхнюю линию рисует виджет menuRowSeparator, нижнюю — comboRowSeparator.
             "QWidget#widget_3 { "
             "   background-color: " + windowBgHex + " !important; "
-                                                    "   border-top: 1px solid " + borderAccentHex + " !important; "
-                                                                                                       "   min-height: 34px; "
-                                                                                                       "   max-height: 34px; "
-                                                                                                       "}"
-            "/* Линия-разделитель между шапкой окна и файловым меню */"
+                                                    "}"
+            "/* Менюбар: рамки рисуют отдельные 1px-виджеты (см. конструктор), "
+            "   QSS-рамка попадает под фон ::item:selected и «исчезает». */"
             "QMenuBar { "
-            "   border-top: 1px solid " + borderAccentHex + " !important; "
+            "   border: none !important; "
             "}"
 
                                                                                                        "/* --- КАРТОЧКИ ПАРАМЕТРОВ ОБУЧЕНИЯ (ЖЕСТКАЯ ФИКСАЦИЯ СТИЛЯ) --- */"
@@ -11329,17 +12270,16 @@ void Neuro_programm::applyGlobalFonts()
                                                                                                                                                                                                                                                      "   border: none; "
                                                                                                                                                                                                                                                      "}"
 
-                                                                                                                                                                                                                                                     "/* Верхний файловое меню */"
+                                                                                                                                                                                                                                                     "/* Верхнее файловое меню (рамки рисуют отдельные 1px-виджеты) */"
                                                                                                                                                                                                                                                      "QMenuBar { "
                                                                                                                                                                                                                                                      "   background-color: " + windowBgHex + " !important; "
-                                                                                                                                                                                                                                                                                             "   border-top: 1px solid " + borderAccentHex + "; "
-                                                                                                                                                                                                                                                                                             "   border-bottom: none; "
-                                                                                                                                                                                                                                                                                                                                                "   padding: 6px 2px; "
+                                                                                                                                                                                                                                                                                             "   border: none; "
+                                                                                                                                                                                                                                                                                                                                                "   padding: 0px 2px; "
                                                                                                                                                                                                                                                                                                                                                 "}"
                                                                                                                                                                                                                                                                                                                                                 "QMenuBar::item { "
                                                                                                                                                                                                                                                                                                                                                 "   background: transparent; "
                                                                                                                                                                                                                                                                                                                                                 "   color: " + palette.color(QPalette::WindowText).name() + " !important; "
-                                                                                                                                                                                                                                                                                                                                                                                                            "   padding: 6px 12px; "
+                                                                                                                                                                                                                                                                                                                                                                                                            "   padding: 2px 10px; "
                                                                                                                                                                                                                                                                                                                                                                                                             "   font-weight: bold; "
                                                                                                                                                                                                                                                                                                                                                                                                             "}"
                                                                                                                                                                                                                                                                                                                                                                                                             "QMenuBar::item:selected { background-color: " + borderAccentHex + " !important; }"
@@ -11443,13 +12383,25 @@ void Neuro_programm::applyGlobalFonts()
                     }
                 }
             }
+            else if (objName == "titleMenuSeparator" || objName == "menuRowSeparator" ||
+                     objName == "comboRowSeparator")
+            {
+                // Сепараторы рисуют 1px-линию сами (SolidLineWidget::paintEvent).
+                // Их нельзя отдавать QStyleSheetStyle: его фон перекрывает линию,
+                // а sendEvent(StyleChange) ниже пересобирает стиль виджета.
+                widget->setAttribute(Qt::WA_StyledBackground, false);
+                widget->setAttribute(Qt::WA_NoSystemBackground, true);
+                widget->setAutoFillBackground(false);
+                continue;
+            }
             else
             {
                 if (objName != "btnTerminal" && objName != "btnSearch" &&
                         objName != "btnLogs"     && objName != "btnTogglePip" &&
                         objName != "btnAIChat"   && className != "QStatusBar" &&
                         className != "QMenuBar"  && objName != "widget_3" &&
-                        objName != "leftSideBarContainer")
+                        objName != "leftSideBarContainer" &&
+                        objName != "leftSidebarSeparator")
                 {
                     widget->setStyleSheet("");
                 }
@@ -11470,7 +12422,119 @@ void Neuro_programm::applyGlobalFonts()
     // Повторно накатываем общую тему: цикл выше очищает локальные styleSheet(),
     // и скроллбары обоих редакторов должны получить единый стиль последними.
     qApp->setStyleSheet(appStyleSheet);
+
+    // Смена темы пересоздаёт QSS и может переиграть геометрию верхнего бара
+    // (высота панели комбо уходит в 34px из min-height, а контейнер остаётся 85px —
+    // низ панели срезается). Возвращаем эталон: высоты панелей + высоту контейнера.
+    this->relayoutTopBar();
     qApp->processEvents();
+}
+
+// Единая точка восстановления геометрии верхнего бара (шапка → линия → меню →
+// линия → панель комбо). Вызывается после любого вмешательства в QSS, потому что
+// глобальный стиль может навязать widget_3 собственную min-height.
+void Neuro_programm::layoutProjectActionButtons()
+{
+    if (!isUiAlive()) return;
+    if (!ui || !ui->dockContentsStack) return;
+
+    // Кнопки-карточки лежат на page_4 без менеджера компоновки (абсолютная
+    // геометрия из .ui). Обновляем только ШИРИНУ и X, никогда не трогая
+    // высоту/флаги: смена geometry у Breeze-кнопки сама по себе безопасна,
+    // а вот неверная ширина (брали width() страницы, а не реальную ширину
+    // дока) сжимала текст в «...». Источник ширины — сам стек страниц.
+    const QList<QPushButton *> cards = {
+        ui->btnNewProgect, ui->btnOpenProgect, ui->openProgectSpisok
+    };
+
+    const int sideMargin = 8;
+    const int availW = ui->dockContentsStack->width();
+    if (availW <= 0) return;
+
+    for (QPushButton *btn : cards) {
+        if (!btn) continue;
+        const QRect g = btn->geometry();
+        btn->setGeometry(sideMargin, g.y(),
+                         qMax(60, availW - sideMargin * 2), g.height());
+    }
+}
+
+void Neuro_programm::relayoutTopBar()
+{
+    if (!ui) return;
+
+    // Шапка и меню — фиксированные высоты из общих констант.
+    if (ui->customTitleBarPanel) ui->customTitleBarPanel->setFixedHeight(kTitleBarH);
+    if (this->customMenuBar)     this->customMenuBar->setFixedHeight(kMenuBarH);
+    if (ui->widget_3)            ui->widget_3->setFixedHeight(kWidget3H);
+
+    // Держим строку виджетов без вертикальных отступов: kWidget3H = комбо + 2px.
+    if (ui->widget_3) {
+        if (QHBoxLayout *rowLayout = qobject_cast<QHBoxLayout*>(ui->widget_3->layout())) {
+            const QMargins m = rowLayout->contentsMargins();
+            if (m.top() != 0 || m.bottom() != 1) {
+                rowLayout->setContentsMargins(m.left(), 0, m.right(), 1);
+            }
+        }
+    }
+
+    // Сепараторы: вытаскиваем наверх стека. QToolBarLayout перекладывает
+    // элементы при каждой активации layout'а, и полоса иногда оказывалась под
+    // панелью комбо (её закрашивал фон widget_3) — поднимаем явно.
+    if (ui->customTitleBarPanel) {
+        if (QWidget *topWrapper = ui->customTitleBarPanel->parentWidget()) {
+            // Порядок важен: raise() поднимает элемент над другим. Сепараторы
+            // обязаны быть над панелями (их фон #eff0f1 иначе закрывает линию).
+            const char *kSepNames[] = { "comboRowSeparator", "menuRowSeparator", "titleMenuSeparator" };
+            for (const char *name : kSepNames) {
+                if (QWidget *sep = topWrapper->findChild<QWidget *>(QString::fromLatin1(name))) {
+                    sep->raise();
+                }
+            }
+        }
+    }
+
+    // Сепараторы и стек: пересобираем полную высоту контейнера.
+    if (ui->customTitleBarPanel) {
+        QWidget *topWrapper = ui->customTitleBarPanel->parentWidget();
+        QToolBar *topBar = qobject_cast<QToolBar*>(topWrapper ? topWrapper->parentWidget() : nullptr);
+        if (topWrapper && topBar) {
+            constexpr int kSeparatorsH = 3; // title / menuRow / comboRow
+            const int total = kTitleBarH + kMenuBarH + kWidget3H + kSeparatorsH;
+
+            // Тулбар ровно по контенту: собственный chrome QToolBarLayout добавлять
+            // нельзя — иначе под панелью комбо появляется второе ребро/лишняя линия.
+            // Отступы QToolBarLayout тоже обнуляем: по умолчанию 4px, из-за них
+            // весь стек панелей съезжал вниз и низ полосы комбо обрезался.
+            if (QLayout *barLayout = topBar->layout()) {
+                if (barLayout->contentsMargins() != QMargins())
+                    barLayout->setContentsMargins(0, 0, 0, 0);
+            }
+            topWrapper->setFixedHeight(total);
+            topBar->setMinimumHeight(total);
+            topBar->setMaximumHeight(total);
+            topBar->setFixedHeight(total);
+        }
+    }
+
+    // Вложенный QVBoxLayout внутри topWrapper не активируется сам по себе:
+    // при смене высот строки остаются в (0,0) и наезжают друг на друга
+    // (нижняя полоса уезжает под рабочую область). Раскладываем явно.
+    if (QWidget *wrapper = ui->customTitleBarPanel ? ui->customTitleBarPanel->parentWidget() : nullptr) {
+        if (QLayout *stack = wrapper->layout()) {
+            stack->activate();
+        }
+    }
+
+    if (ui->widget_3) ui->widget_3->update();
+    if (this->customMenuBar) this->customMenuBar->update();
+
+    // Диагностика: срабатывает только при реальном рассинхроне высот
+    // (признак обрезки панели комбо), в норме молчит.
+    if (ui->widget_3 && ui->widget_3->height() > 0 && ui->widget_3->height() != kWidget3H) {
+        qWarning() << "[TOPBAR] Панель комбо получила чужую высоту:"
+                   << ui->widget_3->height() << "вместо" << kWidget3H;
+    }
 }
 
 void Neuro_programm::applyThemeColors(bool /*isDarkTheme*/)
@@ -11480,50 +12544,54 @@ void Neuro_programm::applyThemeColors(bool /*isDarkTheme*/)
 
     QString colorBreezeLight   = "#eff0f1";
     QString colorBreezeText    = "#232629";
-    QString colorWidget3Bg     = "#f5f6f7";
-    QString colorBorder        = "#bcbebf"; // Оставляем только для нижней панели файлов widget_3
 
     QString style = QString(
                 // КНОПКИ УПРАВЛЕНИЯ ОКНОМ
+                // Фон, hover и глиф рисует TitleBarButton (paintEvent): так
+                // содержимое гарантированно центрируется в кнопке. Здесь
+                // оставлена только «рамка по умолчанию», чтобы QStyleSheetStyle
+                // не добавлял кнопке собственные поля/градиент.
                 "QPushButton#btnMinimize, QPushButton#btnMaximize, QPushButton#btnClose {"
-                "   background-color: transparent !important;"
-                "   border: 0px solid transparent !important;"
-                "   border-radius: 0px; outline: none;"
-                "   color: %2 !important;"
-                "   font-size: 11px;"
-                "}"
-                "QPushButton#btnMinimize:hover, QPushButton#btnMaximize:hover {"
-                "   background-color: #e1e2e3 !important;"
-                "}"
-                "QPushButton#btnClose:hover {"
-                "   background-color: #e81123 !important;"
-                "   color: white !important;"
+                "   background: transparent !important;"
+                "   border: none !important;"
+                "   border-radius: 0px;"
+                "   outline: none;"
+                "   padding: 0px;"
+                "   margin: 0px;"
                 "}"
 
-                // МЕНЮБАР (линия-разделитель под шапкой окна)
+                // МЕНЮБАР: рамки не задаём — линии рисуют 1px-виджеты
+                // (titleMenuSeparator над меню, menuRowSeparator под ним).
+                // margin: 0 обязателен: иначе QStyleSheetStyle раздувает высоту
+                // пунктов, меню перестаёт помещаться в kMenuBarH=26 и наезжает
+                // на полосу comboRowSeparator под ним (она исчезала).
                 "QMenuBar {"
                 "   background-color: %1 !important;"
                 "   color: %2 !important;"
                 "   border: none !important;"
-                "   border-top: 1px solid %4 !important;"
+                "   margin: 0px !important;"
+                "   padding: 0px !important;"
                 "}"
                 "QMenuBar::item:selected {"
                 "   background-color: %3 !important;"
                 "   color: white !important;"
                 "}"
 
-                // Тонкая линия над widget_3: отделяет файловое меню от панели комбобоксов
+                // Панель комбобоксов: только текст. Фон намеренно НЕ задаём:
+                // QSS-заливка рисуется поверх комбоRowSeparator (полоса под
+                // панелью пропадала). Подложку дают палитра и topWrapper.
+                // Высота — исключительно из C++ (kWidget3H).
                 "QWidget#widget_3 {"
-                "   background-color: %5 !important;"
                 "   color: %2 !important;"
                 "   border-left: none !important;"
                 "   border-right: none !important;"
+                "   border-top: none !important;"
                 "   border-bottom: none !important;"
-                "   border-top: 1px solid %4 !important;"
                 "}"
                 )
-            // Исправлено: Один вызов multi-arg через запятую
-            .arg(colorBreezeLight, colorBreezeText, colorHighlight, colorBorder, colorWidget3Bg);
+            // В строке ровно три плейсхолдера (%1..%3): лишние аргументы
+            // молча теряются и дают предупреждение «argument(s) missing».
+            .arg(colorBreezeLight, colorBreezeText, colorHighlight);
 
     this->setStyleSheet(style);
 }
@@ -11545,10 +12613,31 @@ void Neuro_programm::showEvent(QShowEvent *event) {
 
     // Насильно заставляем таблицу вытащить накопленный кэш ошибок из памяти на экран!
     this->refreshProblemsTableView();
+
+    // Полоса кнопок статусбара: выравниваем по панели «Проекты и файлы»
+    // (после show() геометрия дока уже валидна). Повторяем в следующем цикле,
+    // потому что Qt может досчитать layout только после первого прохода.
+    this->updateStatusBarButtonsGeometry();
+    QTimer::singleShot(0, this, [this]() { this->updateStatusBarButtonsGeometry(); });
+
+    // Карточки «Проекты и файлы» разложены абсолютными координатами из .ui:
+    // до показа окна ширины ещё нет, поэтому выравниваем их по реальной
+    // ширине дока здесь и ещё раз в следующем цикле событий.
+    this->layoutProjectActionButtons();
+    QTimer::singleShot(0, this, [this]() { this->layoutProjectActionButtons(); });
+
+    // Верхняя строка (комбо №1 «Проекты» + тройка «файл / ✕ / функции»):
+    // до показа окна геометрия дока/редактора невалидна, поэтому привязка
+    // тройки к стыку дока считается только здесь — сразу и на следующем цикле
+    // (Qt может досчитать layout'ы лишь после первого прохода показа).
+    this->updateWidget3Padding();
+    QTimer::singleShot(0, this, [this]() { this->updateWidget3Padding(); });
 }
 
 void Neuro_programm::updateWorkspaceSeparator()
 {
+    // Может прийти по таймеру после закрытия окна (ui уже удалён).
+    if (!isUiAlive()) return;
     // Разделитель «рабочая область ↔ leftDockWidget».
     // Когда файл открыт — редактор сам рисует две линии вокруг панели номеров строк,
     // отдельная линия не нужна. Когда файлов нет (стартовый экран/панель ИИ) —
@@ -11576,13 +12665,24 @@ void Neuro_programm::alignWidget3RowHeights()
 {
     if (!ui->widget_3) return;
 
-    // Панель 29px, 1px сверху — линия-разделитель. Контент 24px, по центру по вертикали.
-    const int rowHeight = 24;
+    // Панель подогнана по высоте комбобоксов (kRowItemH + 2px под линию/запас).
+    // Контент kRowItemH, по центру по вертикали.
+    const int rowHeight = kRowItemH;
+
+    // Вспомогательное: принадлежит ли виджет «тройке» (левой или правой группе)?
+    // Этими виджетами управляют layoutFileControls/layoutRightToolbarGroup
+    // (ручной setGeometry), поэтому глобальная подгонка высот их НЕ трогает —
+    // иначе setFixedSize(28,28) растягивал ✕ и ↺/↻ на всю строку, и они
+    // «прилипали» к краям и обрезались.
+    const auto inHeaderGroup = [this](QWidget *w) -> bool {
+        return (m_fileControlsGroup && m_fileControlsGroup->isAncestorOf(w))
+                || (m_rightToolbarGroup && m_rightToolbarGroup->isAncestorOf(w));
+    };
 
     // Комбобоксы верхней строки — фиксированная высота, вертикально по центру.
     const auto combos = ui->widget_3->findChildren<QComboBox *>();
     for (QComboBox *combo : combos) {
-        if (!combo) continue;
+        if (!combo || inHeaderGroup(combo)) continue;
         combo->setFixedHeight(rowHeight);
         combo->setSizePolicy(combo->sizePolicy().horizontalPolicy(),
                              QSizePolicy::Fixed);
@@ -11591,7 +12691,7 @@ void Neuro_programm::alignWidget3RowHeights()
     // Кнопка закрытия файла и любые QPushButton строки — та же высота.
     const auto pushButtons = ui->widget_3->findChildren<QPushButton *>();
     for (QPushButton *btn : pushButtons) {
-        if (!btn) continue;
+        if (!btn || inHeaderGroup(btn)) continue;
         btn->setFixedHeight(rowHeight);
         btn->setSizePolicy(btn->sizePolicy().horizontalPolicy(),
                            QSizePolicy::Fixed);
@@ -11600,16 +12700,662 @@ void Neuro_programm::alignWidget3RowHeights()
     // Кнопки-иконки (сплит, миникарта, ИИ) — квадрат 24×24, по центру.
     const auto toolButtons = ui->widget_3->findChildren<QToolButton *>();
     for (QToolButton *btn : toolButtons) {
-        if (!btn) continue;
+        if (!btn || inHeaderGroup(btn)) continue;
         btn->setFixedSize(rowHeight, rowHeight);
     }
 }
 
+// Левое ребро тройки «файл / ✕ / функции»: правый край дока «Проекты и файлы»
+// минус 2px (пользователь просил прижаться к стыку с зазором 2px).
+int Neuro_programm::fileControlsAnchorX() const
+{
+    if (!ui || !ui->widget_3 || !ui->leftDockWidget)
+        return m_fileControlsAnchorX > 0 ? m_fileControlsAnchorX : kRowSideMargin;
+
+    int anchor = -1;
+
+    // 1. Правый край КОНТЕНТА дока: стабилен во всех состояниях (старт, проект,
+    //    файл) и не зависит от того, какая страница верхнего стека активна.
+    if (ui->leftDockWidget->isVisible() && !ui->leftDockWidget->isFloating()) {
+        QWidget *content = ui->leftDockWidget->widget();
+        QWidget *edgeSource = (content && content->width() > 0) ? content : ui->leftDockWidget;
+        const QPoint rightGlobal = edgeSource->mapToGlobal(
+                    QPoint(edgeSource->width(), 0));
+        const int contentRight = ui->widget_3->mapFromGlobal(rightGlobal).x();
+        // Требование ТЗ: 2px от правого края панели «Проекты и файлы».
+        anchor = contentRight - kFileControlsDockGap;
+    }
+
+    // 2. Дока нет (до показа ещё не разложен) — левый край редактора:
+    //    полоса номеров строк всегда в x=0 клиентской области CodeEditor.
+    if (anchor < 0) {
+        if (CodeEditor *editor = getLeftPaneEditor()) {
+            if (editor->isVisible() && editor->width() > 0) {
+                anchor = ui->widget_3->mapFromGlobal(editor->mapToGlobal(QPoint(0, 0))).x();
+            }
+        }
+    }
+
+    // 3. Ничего не измерили — держим последнее известное значение, чтобы при
+    //    открытии первого файла тройка не прыгала с края на якорь.
+    //    ВАЖНО: если док видим, но ещё не разложен (ширина 0) — это НЕ повод
+    //    раскладывать группу по устаревшему якорю: на таком проходе комбо
+    //    функций получало геометрию поверх файлового комбо и ✕. Возвращаем -1,
+    //    а layoutFileControls() на это просто не трогает геометрию.
+    if (anchor < 0) {
+        const bool dockVisible = ui->leftDockWidget->isVisible()
+                                 && !ui->leftDockWidget->isFloating();
+        QWidget *content = ui->leftDockWidget->widget();
+        const bool dockMeasured = !dockVisible
+                                  || (content && content->width() > 0);
+        if (!dockMeasured)
+            return -1;
+        anchor = m_fileControlsAnchorX > 0 ? m_fileControlsAnchorX : kRowSideMargin;
+    }
+
+    const_cast<Neuro_programm*>(this)->m_fileControlsAnchorX = anchor;
+    return anchor;
+}
+
+// Левый отступ комбо №1 «Проекты» в координатах widget_3: левый край контента
+// дока + тот же внутренний отступ, что даёт дерево проекта (рамка QTreeView).
+// Считается по геометрии виджета дерева, а не по viewport(), поэтому одно и то
+// же значение и при старте (дерево скрыто), и при открытом проекте.
+int Neuro_programm::projectComboMarginX() const
+{
+    if (!ui || !ui->widget_3 || !ui->leftDockWidget)
+        return kRowSideMargin;
+
+    if (!ui->leftDockWidget->isVisible() || ui->leftDockWidget->isFloating())
+        return kRowSideMargin;
+
+    QWidget *content = ui->leftDockWidget->widget();
+    QWidget *from = (content && content->width() > 0) ? content : ui->leftDockWidget;
+
+    int pad = kRowSideMargin;
+    // Дерево проекта стоит вплотную к левому краю контента дока; его отступ =
+    // рамка дерева + поле вьюпорта. Берём x() дерева внутри контента.
+    if (ui->treeView && ui->treeView->parentWidget() == from) {
+        pad = ui->treeView->x();
+    }
+
+    const QPoint leftGlobal = from->mapToGlobal(QPoint(0, 0));
+    const int contentLeft = ui->widget_3->mapFromGlobal(leftGlobal).x();
+    return qMax(kRowSideMargin, contentLeft + pad);
+}
+
+
+// Кнопка-пиктограмма для строк верхней панели (однопанельный и сплит-режим):
+// ровно kRowItemH×kRowItemH, без рамки/подложки, hover/нажатие — Breeze-подсветка.
+QToolButton *Neuro_programm::makeRowIconButton(const QString &objectName,
+                                               const QByteArray &svg,
+                                               const QString &toolTip, QWidget *parent)
+{
+    QIcon icon;
+    QPixmap normal;
+    normal.loadFromData(svg);
+    if (!normal.isNull()) {
+        icon.addPixmap(normal, QIcon::Normal, QIcon::Off);
+    }
+
+    QToolButton *btn = new QToolButton(parent ? parent : ui->widget_3);
+    btn->setObjectName(objectName);
+    btn->setIcon(icon);
+    btn->setIconSize(QSize(16, 16));
+    btn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    // Не autoRaise: рисуем ВЫПУКЛУЮ (объёмную) кнопку собственным QSS —
+    // светлая «фаска» сверху/слева, тень снизу/справа, плоское нажатие.
+    btn->setAutoRaise(false);
+    btn->setFocusPolicy(Qt::NoFocus);   // строка не должна отбирать фокус у редактора
+    btn->setFixedSize(kRowItemH, kRowItemH);
+    btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    btn->setToolTip(toolTip);
+    btn->setStyleSheet(QStringLiteral(
+        "QToolButton {"
+        "  border: 1px solid #c2c8cf;"
+        "  border-top-color: #e7eaee;"
+        "  border-left-color: #e2e6ea;"
+        "  border-right-color: #b3bac2;"
+        "  border-bottom-color: #a9b1ba;"
+        "  border-radius: 4px;"
+        "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+        "                              stop:0 #ffffff, stop:1 #e6e9ed);"
+        "  padding: 0;"
+        "}"
+        "QToolButton:hover {"
+        "  border-color: #3daee9;"
+        "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+        "                              stop:0 #f7fcff, stop:1 #d7ecf8);"
+        "}"
+        "QToolButton:pressed {"
+        "  border-top-color: #a9b1ba;"
+        "  border-left-color: #b3bac2;"
+        "  border-right-color: #e2e6ea;"
+        "  border-bottom-color: #e7eaee;"
+        "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+        "                              stop:0 #d3d8de, stop:1 #e2e6ea);"
+        "}"
+        "QToolButton:disabled {"
+        "  color: #b0b6bd;"
+        "  border-color: #d7dbe0;"
+        "  background: #f0f2f4;"
+        "}"));
+    return btn;
+}
+
+// Кнопка отмены/повтора. Действует на редактор, который сейчас в фокусе, иначе —
+// на тот, к какой панели она относится (левая строка → левый редактор,
+// правая строка сплита → правый редактор).
+QToolButton *Neuro_programm::makeUndoButton(const QString &objectName, bool redo,
+                                            QWidget *parent)
+{
+    QToolButton *btn = makeRowIconButton(
+        objectName, rowUndoGlyphSvg(redo),
+        redo ? tr("Повторить (Ctrl+Shift+Z)") : tr("Отменить (Ctrl+Z)"), parent);
+
+    connect(btn, &QToolButton::clicked, this, [this, btn, redo]() {
+        // Кнопка привязана к СВОЕЙ панели: правая группа в сплите → правый
+        // редактор, иначе → левый редактор текущей страницы. Это совпадает с
+        // поведением updateUndoRedoButtons (доступность считается по тому же
+        // редактору), поэтому индикатор Undo/Redo не «перескакивает» между
+        // панелями в зависимости от фокуса.
+        const bool rightPane = m_rightToolbarGroup
+                && m_rightToolbarGroup->isAncestorOf(btn);
+        CodeEditor *target = rightPane ? rightEditor.data() : getLeftPaneEditor();
+        if (!target || !target->document())
+            return;
+        if (redo) target->document()->redo();
+        else      target->document()->undo();
+        updateUndoRedoButtons();
+    });
+
+    return btn;
+}
+
+// Включает/выключает Undo/Redo обеих панелей по доступности истории отмены.
+// Заодно «лениво» подписывает документ каждой панели на undoAvailable/redoAvailable,
+// чтобы кнопки обновлялись СРАЗУ после правки (без этого они остаются в старом
+// состоянии: в левой панели документ вообще не был подписан, и Undo не загорался
+// после изменения текста).
+void Neuro_programm::updateUndoRedoButtons()
+{
+    // Сигналы документа (undoAvailable/redoAvailable) могут прийти уже после
+    // закрытия окна — ui в этот момент удалён.
+    if (!isUiAlive()) return;
+
+    // Подписываем документ редактора на сигналы истории ОДИН раз (метка в свойстве).
+    const auto wireDoc = [this](CodeEditor *editor) {
+        if (!editor || !editor->document()) return;
+        QTextDocument *doc = editor->document();
+        if (doc->property("undoRedoWired").toBool()) return;
+        doc->setProperty("undoRedoWired", true);
+        connect(doc, &QTextDocument::undoAvailable, this,
+                [this](bool) { this->updateUndoRedoButtons(); });
+        connect(doc, &QTextDocument::redoAvailable, this,
+                [this](bool) { this->updateUndoRedoButtons(); });
+    };
+
+    const auto sync = [&wireDoc](QToolButton *undoBtn, QToolButton *redoBtn,
+                                 CodeEditor *editor) {
+        wireDoc(editor);
+        QTextDocument *doc = editor ? editor->document() : nullptr;
+        const bool canUndo = doc && doc->isUndoAvailable();
+        const bool canRedo = doc && doc->isRedoAvailable();
+        if (undoBtn && undoBtn->isEnabled() != canUndo) undoBtn->setEnabled(canUndo);
+        if (redoBtn && redoBtn->isEnabled() != canRedo) redoBtn->setEnabled(canRedo);
+    };
+
+    sync(m_btnUndo, m_btnRedo, getLeftPaneEditor());
+
+    const bool splitActive = btnSplitScreen && btnSplitScreen->isChecked()
+            && !rightEditor.isNull();
+    sync(m_rightBtnUndo, m_rightBtnRedo, splitActive ? rightEditor.data() : nullptr);
+}
+
+// ✕ «закрыть файл» активна только при открытом файле. Нет открытого файла —
+// кнопка заблокирована (серая). Закрыли последний файл — снова блокируем (ТЗ).
+void Neuro_programm::updateCloseFileButtonState()
+{
+    if (!isUiAlive()) return;
+    if (!ui || !ui->btnCloseFile) return;
+
+    // «Открыт ли реальный документ». getLeftPaneEditor() не подходит: на
+    // стартовом экране/экране приветствия он тоже находится, поэтому ✕ была
+    // активной ещё до открытия первого файла. leftPaneDocumentPath() возвращает
+    // путь только для настоящей страницы-документа.
+    const bool hasFile = !this->leftPaneDocumentPath().isEmpty();
+    if (ui->btnCloseFile->isEnabled() != hasFile)
+        ui->btnCloseFile->setEnabled(hasFile);
+
+    // ВАЖНО: у QWidget с ручной позицией (без layout) минимум задаёт сам код
+    // группы; enabled-состояние НЕ должно маскировать кнопку.
+    if (hasFile && !ui->btnCloseFile->isHidden())
+        ui->btnCloseFile->raise();
+
+    ui->btnCloseFile->setToolTip(hasFile
+        ? QStringLiteral("Закрыть текущий файл")
+        : QStringLiteral("Нет открытого файла — закрывать нечего"));
+}
+
+// Собирает тройку в один контейнер: btnUndo → btnRedo → fileComboBox → ✕ →
+// comboDevice с зазором 1px. Отдельный контейнер нужен, потому что spacing в
+// QHBoxLayout общий на всю строку, а внутренние промежутки тройки должны быть
+// ровно 1px, тогда как остальные элементы строки разнесены на 6px.
+void Neuro_programm::ensureFileControlsGroup()
+{
+    if (!ui || !ui->widget_3)
+        return;
+
+    QHBoxLayout *rowLayout = qobject_cast<QHBoxLayout*>(ui->widget_3->layout());
+    if (!rowLayout)
+        return;
+
+    if (m_fileControlsGroup && m_fileControlsGroup->parentWidget() == ui->widget_3)
+        return;
+
+    if (!ui->fileComboBox || !ui->btnCloseFile || !ui->comboDevice)
+        return;
+
+    // --- СТРОКА ВЕРХНЕЙ ПАНЕЛИ «Undo / Redo / файл / ✕ / функции» ---
+    // Тройку собираем сами (см. ensureFileControlsGroup), поэтому .ui не правим.
+    // Кнопки Undo/Redo создаёт общий фабричный метод: тот же вид используется
+    // и в правой панели сплит-режима.
+    // Кнопка ✕ — строго квадрат 24×24. QSS-padding (5px 12px) задаёт ширину
+    // «по содержимому» и перебивает setFixedWidth, поэтому padding обнуляем и
+    // центрируем иконку через iconSize — иначе крестик уезжает из центра.
+    const int btnSide = kRowItemH;
+    // Кнопка ✕ закрытия файла: выпуклая кнопка (видна всегда, не только при
+    // наведении), с явным состоянием нажатия — «вдавливается» в шапку.
+    // В недоступном состоянии (неактивная/приглушённая шапка) — погашена
+    // серым, чтобы было видно, что панель сначала нужно активировать.
+    ui->btnCloseFile->setStyleSheet(QStringLiteral(
+        "QPushButton { border: 1px solid #cbd5e1; border-radius: 4px;"
+        " background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+        " stop:0 #ffffff, stop:1 #e8edf3);"
+        " padding: 0; }"
+        "QPushButton:hover { border-color: #94a3b8;"
+        " background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+        " stop:0 #ffffff, stop:1 #dde5ee); }"
+        "QPushButton:pressed { border-color: #94a3b8;"
+        " background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,"
+        " stop:0 #d7dee7, stop:1 #c3ccd7);"
+        " padding: 1px 0 0 1px; }"
+        "QPushButton:disabled { border-color: #e2e8f0; border-radius: 4px;"
+        " background-color: #eef1f5; }"));
+    ui->btnCloseFile->setIconSize(QSize(12, 12));
+    ui->btnCloseFile->setFixedSize(btnSide, btnSide);
+    ui->btnCloseFile->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+
+    // Undo/Redo — первые две кнопки тройки (ТЗ: они стоят СЛЕВА от файла).
+    // Состояние доступности синхронизирует updateUndoRedoButtons().
+    m_btnUndo = makeUndoButton(QStringLiteral("btnUndo"), false, ui->widget_3);
+    m_btnRedo = makeUndoButton(QStringLiteral("btnRedo"), true, ui->widget_3);
+
+    m_fileControlsGroup = new QWidget(ui->widget_3);
+    m_fileControlsGroup->setObjectName(QStringLiteral("fileControlsGroup"));
+    m_fileControlsGroup->setAttribute(Qt::WA_StyledBackground, false);
+    // Группа занимает ВСЮ высоту строки: иначе Qt сжимал бы её по sizeHint (28),
+    // и дети, отцентрированные по kWidget3H (30), обрезались по нижнему краю
+    // самой группы.
+    m_fileControlsGroup->setFixedHeight(kWidget3H);
+    m_fileControlsGroup->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+
+    // Без QHBoxLayout внутри контейнера: геометрию тройки выставляем явно
+    // через setGeometry в layoutFileControls() — так зазоры всегда ровно 1px,
+    // а авторазмещение Qt на старте не «залипает» на промежуточном проходе.
+
+    // Комбо №3 «Навигация по функциям»: длинные имена функций раздувают его
+    // minimumSizeHint (AdjustToContents) до 200+ px, из-за чего тройка не
+    // влезает в строку. Адаптивную ширину задаёт layoutFileControls, поэтому
+    // политику переводим на Preferred — поле может сжиматься под окно.
+    ui->comboDevice->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    ui->comboDevice->setMinimumContentsLength(10);
+    ui->comboDevice->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    ui->fileComboBox->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+
+    // Переносим готовые виджеты из .ui кодом: сам .ui не правим.
+    rowLayout->removeWidget(ui->fileComboBox);
+    rowLayout->removeWidget(ui->btnCloseFile);
+    rowLayout->removeWidget(ui->comboDevice);
+    rowLayout->removeWidget(ui->cursorPosLabel);
+
+    // Перевешиваем на контейнер: дальше их положением управляет setGeometry.
+    m_btnUndo->setParent(m_fileControlsGroup);
+    m_btnRedo->setParent(m_fileControlsGroup);
+    ui->fileComboBox->setParent(m_fileControlsGroup);
+    ui->btnCloseFile->setParent(m_fileControlsGroup);
+    ui->comboDevice->setParent(m_fileControlsGroup);
+
+    // Метка координат курсора ИЗ ШАПКИ УБРАНА: координаты теперь показывает
+    // единая метка в статусбаре (updateCursorPositionIndicator). Виджет из .ui
+    // держим в группе, но скрытым — на его месте в раскладке будет распорка.
+    if (ui->cursorPosLabel) {
+        ui->cursorPosLabel->setParent(m_fileControlsGroup);
+        ui->cursorPosLabel->hide();
+    }
+
+    // Кнопка закрытия ЛЕВОЙ панели создаётся здесь же (как правая ✕), чтобы
+    // входить в состав группы и раскладываться вместе с остальными детьми.
+    if (!m_btnCloseLeftPane) {
+        m_btnCloseLeftPane = new QToolButton(m_fileControlsGroup);
+        m_btnCloseLeftPane->setObjectName(QStringLiteral("btnCloseLeftPane"));
+        m_btnCloseLeftPane->setText(QStringLiteral("✕"));
+        m_btnCloseLeftPane->setIcon(QIcon::fromTheme(QStringLiteral("window-close")));
+        m_btnCloseLeftPane->setToolTip(QStringLiteral("Закрыть левую панель редактора"));
+        m_btnCloseLeftPane->setFixedSize(22, 22);
+        m_btnCloseLeftPane->setStyleSheet(QStringLiteral(
+            "QToolButton { border: 1px solid #cbd5e1; border-radius: 4px;"
+            " background-color: #f8fafc; color: #64748b;"
+            " font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: bold; }"
+            "QToolButton:hover { background-color: #fee2e2; border-color: #ef4444; color: #dc2626; }"));
+        connect(m_btnCloseLeftPane, &QToolButton::clicked, this, [this]() {
+            if (this->btnSplitScreen) {
+                // Снимаем checked — обработчик toggled(false) вернёт однопанельный режим.
+                this->btnSplitScreen->setChecked(false);
+            }
+        });
+    }
+    m_btnCloseLeftPane->setParent(m_fileControlsGroup);
+    // В однопанельном режиме ✕ закрытия панели НЕ показываем — он появляется
+    // только в сплит-режиме (split-on) и скрывается при выходе (split-off).
+    m_btnCloseLeftPane->hide();
+
+    m_btnUndo->show();
+    m_btnRedo->show();
+    ui->fileComboBox->show();
+    ui->btnCloseFile->show();
+    ui->comboDevice->show();
+
+    // Порядок детей левой группы — зеркалит правую группу:
+    // Undo, Redo, файл, ✕ файла, функции, ✕ панели.
+    // Между «функции» и «✕ панели» layoutFileControls() оставляет распорку
+    // (метка каретки убрана в статусбар).
+    m_leftGroupKids = {
+        m_btnUndo,
+        m_btnRedo,
+        ui->fileComboBox,
+        ui->btnCloseFile,
+        ui->comboDevice,
+        m_btnCloseLeftPane,
+    };
+
+    // Тройка встаёт сразу за комбо №1 «Проекты».
+    int index = rowLayout->indexOf(ui->sidebarNavigatorCombo);
+    if (index < 0) {
+        rowLayout->insertWidget(0, m_fileControlsGroup, 0);
+    } else {
+        rowLayout->insertWidget(index + 1, m_fileControlsGroup, 0);
+    }
+}
+
+// Позиционирует тройку: зазор от комбо №1 до якоря + адаптивные ширины.
+void Neuro_programm::layoutFileControls(QHBoxLayout *rowLayout, int margin)
+{
+    if (!isUiAlive()) return;
+    if (!rowLayout || !m_fileControlsGroup || !ui->sidebarNavigatorCombo || !ui->widget_3)
+        return;
+
+    // Зазор между комбо №1 и тройкой задаётся спацером: spacing в QHBoxLayout
+    // общий на всю строку, а тройка должна стоять на своём месте.
+    constexpr int kMinGap = 6;
+    if (!m_fileControlsGapSpacer) {
+        m_fileControlsGapSpacer = new QSpacerItem(kMinGap, 1, QSizePolicy::Fixed, QSizePolicy::Minimum);
+        rowLayout->insertSpacerItem(rowLayout->indexOf(m_fileControlsGroup), m_fileControlsGapSpacer);
+    }
+
+    // Левая граница группы «Undo/Redo/файл/✕/функции».
+    // ТЗ (однопанельный режим): Undo стоит в 2px справа от правой границы
+    // панели «Проекты и файлы». Сплит-код ставит группу от стыка панелей —
+    // это отдельная ветка в конце функции.
+    const int anchorX = fileControlsAnchorX();
+    const bool splitLayout = this->btnSplitScreen && this->btnSplitScreen->isChecked();
+
+    // ВАЖНО: раскладку НЕ пропускаем при невалидном якоре. Ранний return
+    // оставлял детям геометрию от предыдущего прохода (со сжатой группой), и
+    // после открытия файла комбо функций «висело» поверх файлового комбо и ✕.
+    // При anchorX < 0 берём последний известный якорь, а отсутствие места
+    // корректно обрабатывает groupRoom (дети уезжают за пределы группы).
+    const int effectiveAnchor = (anchorX >= 0)
+        ? anchorX
+        : (m_fileControlsAnchorX > 0 ? m_fileControlsAnchorX : kRowSideMargin);
+
+    // Спейсер между комбо №1 и группой — производная величина: строка
+    // укладывается как [combo1] [spacer] [group], поэтому зазор равен
+    // «левый край группы − правый край combo1».
+    int gapWidth = qMax(kMinGap, effectiveAnchor - (margin + ui->sidebarNavigatorCombo->width()));
+    m_fileControlsGapSpacer->changeSize(gapWidth, 0, QSizePolicy::Fixed, QSizePolicy::Minimum);
+
+    // Адаптивные ширины. Оба комбо не уже 90px и не шире 220px.
+    //
+    // Правый предел левой группы — край левой панели (стык) в сплит-режиме,
+    // иначе правый край окна. Так группа никогда не заезжает под правую группу
+    // (как правая группа не заезжает за экран).
+    constexpr int kComboMinW = 90;
+    constexpr int kComboMaxW = 180;
+    // Минимальная ширина комбо, при которой поле ещё показывается (влезает
+    // стрелка). Ниже этого комбо убирается из полосы целиком — иначе оно
+    // схлопывалось бы в невидимую полоску поверх соседей.
+    constexpr int kComboNarrowW = 40;
+    constexpr int kGapInGroup = 1; // зазор между элементами группы (как справа)
+    const int rowW = ui->widget_3->width();
+
+    // Правый предел: в сплит-режиме — стык панелей, иначе край окна.
+    // Жёстко ограничиваем видимой шириной ОКНА (widget_3 может быть шире
+    // реальной области — тогда группа вылезала за экран).
+    const int winRightW3 = ui->widget_3->mapFromGlobal(
+        QPoint(this->width() - kRowSideMargin, 0)).x();
+    int rightBound = rowW - kRowSideMargin;
+    if (winRightW3 > 0) rightBound = qMin(rightBound, winRightW3);
+    // В сплит-режиме группа не имеет права заехать на правую группу (стык панелей).
+    if (splitLayout) {
+        const int seam = leftPaneRightEdgeX();
+        if (seam > 0) rightBound = qMin(rightBound, seam - kRowSideMargin);
+    }
+
+    // Видимые дети левой группы в фиксированном порядке (зеркалит правую).
+    QList<QWidget*> kids;
+    for (QWidget *w : m_leftGroupKids) {
+        if (w && !w->isHidden()) kids.append(w);
+    }
+    if (kids.isEmpty())
+        return;
+
+    const int gapsTotal = kGapInGroup * (kids.size() - 1);
+
+    // Ширины комбо задаём ЖЁСТКО (min == max): иначе minimumSizeHint комбо
+    // (длинные имена файлов/функций) распирает группу.
+    const auto setComboW = [](QComboBox *combo, int w) {
+        combo->setMinimumWidth(w);
+        combo->setMaximumWidth(w);
+    };
+
+    // Левый край группы: в сплит-режиме — от стыка (anchorX совпадает со
+    // стыком), в однопанельном — правый край дока + 2px (тоже anchorX).
+    // Т.к. строка укладывается как [combo1][spacer][group], groupLeft равен
+    // margin + combo1 + gapWidth — то есть ровно anchorX.
+    const int groupLeft = margin + ui->sidebarNavigatorCombo->width() + gapWidth;
+    // Вместимость группы. Не занижаем её до минимума комбо: при узкой панели
+    // группа всё равно должна ужаться в реально доступное место (иначе она
+    // выезжает за край и закрывает ✕). Нижнего «пола» здесь БЫТЬ НЕ ДОЛЖНО:
+    // qMax(40, …) отдавал группе 40px даже когда места не было вовсе — группа
+    // уезжала за rightBound, а комбо функций ложилось поверх ✕ файла.
+    // Минимум «чтобы комбо не схлопнулись в ноль» защищается отдельно (см. clamp
+    // ширин комбо и подрезку последнего ребёнка ниже).
+    const int groupRoom = qMax(0, rightBound - groupLeft);
+
+    // Ширина виджета группы. Для кнопок берём ФАКТИЧЕСКИЙ минимум, если он
+    // зафиксирован (fixed-size ↺/↻/✕): sizeHint у них бывает меньше реальной
+    // ширины, из-за чего элементы наезжали друг на друга.
+    const auto widgetWidthFor = [&](QWidget *w, int comboW) -> int {
+        const bool isCombo = (w == ui->fileComboBox || w == ui->comboDevice);
+        if (isCombo) return comboW;
+        const int wFixed = (w->minimumWidth() == w->maximumWidth())
+                               ? w->minimumWidth() : 0;
+        return qMax(wFixed, qMax(w->sizeHint().width(), w->minimumSizeHint().width()));
+    };
+
+    // Финальная раскладка.
+    //
+    // Дети берём ИЗ АКТУАЛЬНОГО состояния видимости ещё раз: пока шли
+    // измерения, populateFunctionCombo()/setIDEInStartMode() могли показать
+    // или скрыть comboDevice. Если положиться на прежний список kids, комбо
+    // функций остаётся на старой геометрии и визуально наезжает на файловое.
+    {
+        QList<QWidget*> placeList;
+        for (QWidget *w : m_leftGroupKids) {
+            if (w && !w->isHidden()) placeList.append(w);
+        }
+        QWidget *tail = (m_btnCloseLeftPane && !m_btnCloseLeftPane->isHidden())
+                            ? m_btnCloseLeftPane : nullptr;
+        if (tail) placeList.removeOne(tail);
+        if (placeList.isEmpty())
+            return;
+
+        // Ширины комбо фиксируем ДО setGeometry: setMinimumWidth на ребёнке
+        // без layout перезапускает пересчёт и «откатывает» позицию.
+        const int tailW  = tail ? widgetWidthFor(tail, 0) : 0;
+        const int fixedW = [&]() {
+            int s = 0;
+            for (QWidget *w : placeList) {
+                if (w != ui->fileComboBox && w != ui->comboDevice)
+                    s += widgetWidthFor(w, 0);
+            }
+            return s;
+        }();
+        const int gapsN = kGapInGroup * (placeList.size() - 1 + (tail ? 1 : 0));
+        int comboRoom = groupRoom - fixedW - tailW - gapsN;
+        const int comboEach = qMax(20, comboRoom / 2);
+
+        int wFile = comboEach;
+        int wFunc = comboEach;
+        // Распределение места. Приоритет — ФАЙЛОВОМУ комбо: по ТЗ оно держится
+        // не уже kComboMinW, и только функции ужимаются первыми. Раньше при
+        // равном делении файловое комбо схлопывалось до ~20px, а функции
+        // занимали всё место — визуально «комбо поменялись местами».
+        if (comboRoom < 2 * kComboMinW) {
+            // Места мало: файловому — сколько получится (не меньше 20px,
+            // иначе стрелка не помещается), остальное функциям.
+            wFile = qBound(20, comboRoom - 20, kComboMinW);
+            wFunc = qMax(20, comboRoom - wFile);
+        } else {
+            // Места хватает на оба минимума: файловому — его доля в пределах
+            // [kComboMinW, kComboMaxW], функциям — всё остальное.
+            wFile = qBound(kComboMinW, wFile, kComboMaxW);
+            wFunc = qBound(kComboMinW, comboRoom - wFile, kComboMaxW);
+            // Свободный остаток отдаём функциям (лучше длинные имена видно).
+            const int spare = comboRoom - (wFile + wFunc);
+            if (spare > 0)
+                wFunc = qMin(wFunc + spare, kComboMaxW);
+        }
+        // Жёсткий кламп: два комбо в сумме НЕ шире реально доступного места.
+        // Без него (при завышенном comboRoom) комбо функций получало ширину
+        // «с запасом» и ложилось поверх файлового комбо и кнопки ✕.
+        // Нижний предел comboRoom — 0 (НЕ 40): искусственный «пол» давал
+        // комбо ширины при отсутствии места, и последние дети уезжали за группу.
+        comboRoom = qMax(0, comboRoom);
+        if (wFile + wFunc > comboRoom) {
+            // Ужимаем строго функции: файловое комбо — по ТЗ последним.
+            wFunc = qMax(0, comboRoom - wFile);
+            if (wFile + wFunc > comboRoom)
+                wFile = qMax(0, comboRoom - wFunc);
+        }
+
+        setComboW(ui->fileComboBox, wFile);
+        setComboW(ui->comboDevice, wFunc);
+
+        int x = 0;
+        const int realH = kWidget3H;
+        for (QWidget *w : placeList) {
+            const bool isCombo = (w == ui->fileComboBox || w == ui->comboDevice);
+            const int ww = (w == ui->fileComboBox) ? wFile
+                          : (w == ui->comboDevice) ? wFunc
+                                                   : widgetWidthFor(w, 0);
+            int wh;
+            if (isCombo) {
+                wh = kRowItemH;
+            } else {
+                const int hFixed = (w->minimumHeight() == w->maximumHeight())
+                                       ? w->minimumHeight() : 0;
+                wh = qMax(hFixed, qMax(16, w->sizeHint().height()));
+                if (wh > kRowItemH) wh = kRowItemH;
+            }
+            // Места под группу нет вовсе (док/строка ещё не разложены): вместо
+            // оставления «старой» геометрии (именно она и наезжала друг на
+            // друга) уводим детей за пределы группы — визуально их не видно,
+            // и они не могут перекрыть соседей.
+            if (groupRoom <= 0) {
+                w->setGeometry(-10000, qMax(0, (realH - wh) / 2), qMax(0, ww), wh);
+                continue;
+            }
+            // АБСОЛЮТНАЯ защита от наезда: ребёнок, которому не хватило места,
+            // НЕ сжимается в ноль и НЕ остаётся на старой геометрии — его
+            // уводим за пределы группы. Наезд физически невозможен.
+            const int roomLeft = groupRoom - x;
+            const int minW = isCombo ? kComboNarrowW : 0; // 0 — кнопки не сжимаем
+            if (ww > roomLeft || roomLeft < minW) {
+                // Места нет — убираем элемент из видимой части полосы.
+                if (isCombo) {
+                    // Комбо можно ужать до узкого, но всё же видимого поля.
+                    const int narrow = qMin(ww, qMax(0, roomLeft));
+                    if (narrow >= kComboNarrowW) {
+                        w->setGeometry(x, qMax(0, (realH - wh) / 2), narrow, wh);
+                        x += narrow + kGapInGroup;
+                        continue;
+                    }
+                }
+                w->setGeometry(-10000, qMax(0, (realH - wh) / 2), qMax(0, ww), wh);
+                continue;
+            }
+            w->setGeometry(x, qMax(0, (realH - wh) / 2), ww, wh);
+            x += ww + kGapInGroup;
+        }
+
+        // ✕ закрытия панели — только в сплит-режиме, прижата к правому краю.
+        if (tail) {
+            const int th = qMin(22, kRowItemH);
+            const int tailX = qMax(x, groupRoom - tailW);
+            if (tailX + tailW > groupRoom) {
+                tail->setGeometry(-10000, qMax(0, (realH - th) / 2), tailW, th);
+            } else {
+                tail->setGeometry(tailX, qMax(0, (realH - th) / 2), tailW, th);
+                x = qMax(x, tailX + tailW + kGapInGroup);
+            }
+        }
+
+        // Ширина группы = правая граница последнего ребёнка, но НИКОГДА не шире
+        // реально доступного места (groupRoom). Раньше ширина задавалась просто
+        // суммой детей, поэтому при нехватке места группа вылезала за rightBound
+        // (и накрывала правую группу в сплит-режиме).
+        const int wantedGroupW = qBound(0, x - kGapInGroup, groupRoom);
+        if (m_fileControlsGroup->minimumWidth() != wantedGroupW
+                || m_fileControlsGroup->maximumWidth() != wantedGroupW) {
+            m_fileControlsGroup->setMinimumWidth(wantedGroupW);
+            m_fileControlsGroup->setMaximumWidth(wantedGroupW);
+        }
+
+        // Комбо не должны менять ширину от содержимого: только заданная нами.
+        ui->fileComboBox->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        ui->comboDevice->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        ui->fileComboBox->setMinimumContentsLength(1);
+        ui->comboDevice->setMinimumContentsLength(1);
+        ui->fileComboBox->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        ui->comboDevice->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    }
+
+    // Доступность Undo/Redo — по стеку отмены редакторов обеих панелей.
+    updateUndoRedoButtons();
+    // Доступность ✕ «закрыть файл» — только когда файл действительно открыт.
+    updateCloseFileButtonState();
+}
+
 void Neuro_programm::updateWidget3Padding()
 {
+    // Вызывается и напрямую, и через QTimer::singleShot. После закрытия окна
+    // отложенный вызов приходит с уже удалённым ui — падение в этой строке.
+    if (!isUiAlive()) return;
     if (!ui->widget_3 || !ui->leftDockWidget) return;
 
-    // Все интерактивные виджеты строки — одной высоты, чтобы ровно стояли в панели 29px.
+    // Все интерактивные виджеты строки — одной высоты, чтобы ровно стояли в панели.
     alignWidget3RowHeights();
 
     // 2. Извлекаем или принудительно создаем горизонтальный макет
@@ -11618,7 +13364,9 @@ void Neuro_programm::updateWidget3Padding()
         layout = new QHBoxLayout(ui->widget_3);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(10);
-        layout->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        // Панель имеет фиксированную высоту (kWidget3H): layout не должен
+        // навязывать ей свой минимум, иначе комбо обрезается снизу.
+        layout->setSizeConstraint(QLayout::SetNoConstraint);
 
         // Находим комбобоксы и кнопку внутри widget_3
         QComboBox *fileCombo = ui->widget_3->findChild<QComboBox*>("fileComboBox");
@@ -11677,20 +13425,7 @@ void Neuro_programm::updateWidget3Padding()
         }
     }
 
-    // QSS, воспроизводящий вид Breeze-комбобокса. Нужен, потому что родительский
-    // topWrapper накатывает `QWidget { border: none !important; ... }`, который
-    // перекрывает нативную отрисовку Breeze. Собственный стиль виджета перекрывает
-    // унаследованный от предка.
-    const QString breezeComboQss = QStringLiteral(
-        "QComboBox { background-color: #fcfcfc; border: 1px solid #bdc3c7; border-radius: 3px; padding: 3px 22px 3px 8px; min-height: 20px; color: #232629; } "
-        "QComboBox:hover { border: 1px solid #3daee9; } "
-        "QComboBox:focus { border: 1px solid #3daee9; } "
-        "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 20px; border: none; background: transparent; } "
-        // Стрелка — картинка-шеврон. Рисовать её кодом нельзя: при активном
-        // styleSheet стрелку отрисовывает QStyleSheetStyle мимо QStyle.
-        // Здесь оформление всегда светлое (фон #fcfcfc), поэтому и шеврон тёмный.
-        "QComboBox::down-arrow { image: url(:/Data/system_icons/chevron-down.svg); width: 12px; height: 12px; } "
-        "QComboBox QAbstractItemView { border: 1px solid #bdc3c7; background-color: #ffffff; selection-background-color: #3daee9; selection-color: #ffffff; }");
+    const QString breezeComboQss = breezeComboStyleSheet();
 
     // 2.1. Навигатор по классам/функциям: вид — Breeze.
     if (QComboBox *deviceCombo = ui->widget_3->findChild<QComboBox*>("comboDevice")) {
@@ -11718,28 +13453,33 @@ void Neuro_programm::updateWidget3Padding()
     }
 
     // 2.3. fileComboBox — также Breeze-вид, ширина списка по макс. записи.
+    //      Поле адаптивное (Preferred/Fixed): растёт под длинное имя файла и
+    //      сжимается вместе с панелью, но не уже 90px (см. adjustComboPopupWidth).
     if (QComboBox *fileCombo = ui->widget_3->findChild<QComboBox*>("fileComboBox")) {
         if (breezeStyle) fileCombo->setStyle(breezeStyle);
         fileCombo->setStyleSheet(breezeComboQss);
+        fileCombo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         adjustComboPopupWidth(fileCombo);
     }
 
+    // 2.4. Тройка «файл / ✕ / функции»: один контейнер с зазором 1px,
+    //      левый край привязан к стыку дока «Проекты и файлы» и полосы номеров.
+    ensureFileControlsGroup();
     // 3. Выравнивание первого элемента строки по левому краю treeView.
     //    Берём глобальную геометрию viewport дерева проекта и переводим в координаты widget_3.
-    int margin = 0;
+    // Левый отступ комбо №1 «Проекты»: левый край контента дока + внутренний
+    // отступ дерева. Считается из геометрии дерева (не viewport()), поэтому
+    // одно и то же значение при старте (дерево скрыто), при открытом проекте
+    // и при открытом файле.
+    int margin = projectComboMarginX();
+    // Если док ещё не разложен (старт, ширина 0), один раз пересчитаем на
+    // следующем цикле событий, чтобы строку не оставить с «нулевым» отступом.
     bool needDeferred = false;
-    if (ui->treeView && ui->leftDockWidget && ui->leftDockWidget->isVisible() && !ui->leftDockWidget->isFloating()) {
-        QWidget *anchor = ui->treeView->viewport() ? static_cast<QWidget*>(ui->treeView->viewport())
-                                                   : static_cast<QWidget*>(ui->treeView);
-        if (anchor && anchor->isVisible() && anchor->width() > 0) {
-            const QPoint anchorGlobal = anchor->mapToGlobal(QPoint(0, 0));
-            const QPoint anchorInRow = ui->widget_3->mapFromGlobal(anchorGlobal);
-            margin = qMax(0, anchorInRow.x());
-        } else {
-            // Дерево ещё не разложено (первый показ) — пересчитаем на следующем цикле событий
-            // (однократно, чтобы исключить бесконечную перерисовку).
-            if (!m_paddingDeferred) needDeferred = true;
-        }
+    if (!m_paddingDeferred) {
+        const bool dockReady = ui->leftDockWidget && ui->leftDockWidget->isVisible()
+                && !ui->leftDockWidget->isFloating()
+                && ui->leftDockWidget->widget() && ui->leftDockWidget->widget()->width() > 0;
+        needDeferred = !dockReady;
     }
 
     // Ограничиваем отступ, чтобы строка не выталкивала правый край окна за экран
@@ -11757,9 +13497,59 @@ void Neuro_programm::updateWidget3Padding()
         margin = qMax(0, windowW - requiredRowWidth);
     }
 
-    layout->setContentsMargins(margin, 0, 0, 0);
-    layout->invalidate();
-    layout->activate();
+    // Панель не должна «диктовать» высоту через свой minimumSizeHint — она
+    // фиксирована в конструкторе (kWidget3H). SetNoConstraint обязателен:
+    // иначе activate() применит минимум layout'а к widget_3 и сделает его
+    // бесконечный LayoutRequest -> рекурсия в updateWidget3Padding.
+    layout->setSizeConstraint(QLayout::SetNoConstraint);
+    // 1px воздуха сверху и снизу: панель (kWidget3H=комбо+2) вмещает комбо целиком.
+    // Справа такой же отступ, что и справа у карточек проекта.
+    layout->setContentsMargins(margin, 0, kRowSideMargin, 1);
+
+    // Расстояние между комбо №1 и тройкой задаём спацером, поэтому spacing
+    // строки должен быть 0. Иначе Qt добавляет свой зазор (20px по умолчанию
+    // у этого layout'а) ещё и с каждой стороны спацера, и тройка уезжает
+    // правее якоря на величину spacing.
+    layout->setSpacing(0);
+
+    // В сплит-режиме вторая группа (Undo/Redo/файл/✕/функции) должна начинаться
+    // ровно на стыке панелей: её левый край = правый край левой панели.
+    // СНАЧАЛА правая группа — она выставляет свой правый предел, затем левая
+    // читает актуальный стык (leftPaneRightEdgeX) и не заезжает под правую.
+    layoutRightToolbarGroup(layout);
+
+    // Позиция и ширины левой группы (зеркалит правую, включая лейбл координат
+    // и кнопку закрытия панели). Правая граница — стык панелей в сплит-режиме.
+    layoutFileControls(layout, margin);
+
+    // Сплиттер/окно пересчитывают размеры панелей не в этом проходе: после
+    // показа окна, открытия первого файла и включения сплита стык/ширина дока
+    // смещаются. Повторяем привязку на следующих циклах событий — ИНАЧЕ в
+    // однопанельном режиме группа «залипает» на промежуточной ширине дока и
+    // комбо функций наезжает на комбо файла.
+    if (m_fileControlsGroup && !m_fileControlsGroup->isHidden()) {
+        QTimer::singleShot(0, this, [this]() {
+            if (!isUiAlive()) return;
+            if (auto *row = qobject_cast<QHBoxLayout*>(ui->widget_3->layout())) {
+                this->layoutRightToolbarGroup(row);
+                this->layoutFileControls(row, this->projectComboMarginX());
+            }
+        });
+        QTimer::singleShot(50, this, [this]() {
+            if (!isUiAlive()) return;
+            if (auto *row = qobject_cast<QHBoxLayout*>(ui->widget_3->layout())) {
+                this->layoutRightToolbarGroup(row);
+                this->layoutFileControls(row, this->projectComboMarginX());
+            }
+        });
+    }
+
+    // Жёстко фиксируем высоту панели: QLayout при первичной активации успел
+    // выставить widget_3 минимум = minimumSizeHint() (== высота комбо + QSS),
+    // что больше kWidget3H. Перебиваем явно и не даём layout менять снова.
+    // Через relayoutTopBar — чтобы высота панели и высота контейнера
+    // (QToolBar) всегда пересчитывались вместе, иначе низ панели срезается.
+    this->relayoutTopBar();
 
     if (needDeferred) {
         m_paddingDeferred = true;
@@ -11768,6 +13558,243 @@ void Neuro_programm::updateWidget3Padding()
             this->updateWidget3Padding();
         });
     }
+}
+
+// x правого края левой панели редактора (левая часть mainHorizontalSplitter)
+// в координатах widget_3. Это стык: правая граница левой панели = левая
+// граница правой панели (полосы номеров строк правого редактора).
+int Neuro_programm::leftPaneRightEdgeX() const
+{
+    if (!ui || !ui->widget_3 || !ui->centralStackedWidget)
+        return -1;
+
+    // Стык панелей = правый край ЛЕВОЙ части сплиттера. Его берём у самого
+    // сплиттера (widget(0)), а не у centralStackedWidget: у стека политика
+    // Ignored, и его mapToGlobal() может отдавать устаревшую геометрию.
+    QWidget *leftPane = nullptr;
+    if (ui->mainHorizontalSplitter && ui->mainHorizontalSplitter->count() > 0) {
+        leftPane = ui->mainHorizontalSplitter->widget(0);
+    }
+    if (!leftPane) leftPane = ui->centralStackedWidget;
+
+    if (!leftPane || !leftPane->isVisible() || leftPane->width() <= 0)
+        return -1;
+
+    // Правая граница левой панели в глобальных координатах. Считаем через
+    // сам сплиттер: он — общий предок обеих панелей, поэтому его mapToGlobal
+    // учитывает реальное смещение панелей внутри него.
+    QSplitter *split = ui->mainHorizontalSplitter;
+    QPoint rightGlobal;
+    if (split) {
+        // левый край сплиттера + ширина левой панели
+        rightGlobal = split->mapToGlobal(QPoint(leftPane->x() + leftPane->width(), 0));
+    } else {
+        rightGlobal = leftPane->mapToGlobal(QPoint(leftPane->width(), 0));
+    }
+    return ui->widget_3->mapFromGlobal(rightGlobal).x();
+}
+
+// Раскладка группы правой панели в сплит-режиме: левый край группы (кнопка
+// Undo) ставится РОВНО на стык панелей (правый край левой панели редактора),
+// а ширины комбо считаются от реального свободного места справа, чтобы ✕
+// закрытия правой панели всегда оставалась в пределах строки/экрана.
+void Neuro_programm::layoutRightToolbarGroup(QHBoxLayout *rowLayout)
+{
+    if (!isUiAlive()) return;
+    if (!ui || !ui->widget_3 || !m_rightToolbarGroup || !rowLayout)
+        return;
+    if (!m_rightToolbarGroup->isVisible() || m_rightToolbarGroup->isHidden())
+        return;
+
+    // 1. Левый край группы = правый край левой панели редактора (стык).
+    const int target = leftPaneRightEdgeX();
+    if (target < 0)
+        return;
+
+    // 2. Видимые дети в порядке укладки.
+    QList<QWidget*> kids;
+    for (QWidget *w : m_rightGroupKids) {
+        if (w && !w->isHidden()) kids.append(w);
+    }
+    if (kids.isEmpty())
+        return;
+
+    // 3. Пределы ширины комбо и зазор между элементами группы (как слева).
+    constexpr int kComboMinW = 90;
+    constexpr int kComboMaxW = 180;
+    constexpr int kGapInGroup = 1;
+    const int gapsTotal = kGapInGroup * (kids.size() - 1);
+
+    // 4. Правый предел строки и место под всю группу.
+    //    Приоритет — ФАКТИЧЕСКАЯ ширина правой панели (widgetRightCharts):
+    //    она надёжнее, чем «ширина строки минус стык», и не зависит от того,
+    //    успел ли сплиттер переразложиться в этом проходе. Если панель ещё
+    //    нулевой ширины (стык не пересчитан) — падаем на старую формулу.
+    const int rowRight  = ui->widget_3->width() - kRowSideMargin;
+    int groupRoom = qMax(0, rowRight - target);
+    if (ui->widgetRightCharts && ui->widgetRightCharts->width() > 0) {
+        const int paneRight = ui->widget_3->mapFromGlobal(
+            ui->widgetRightCharts->mapToGlobal(QPoint(ui->widgetRightCharts->width(), 0))).x();
+        const int paneRoom = qMax(0, (paneRight - kRowSideMargin) - target);
+        if (paneRoom > 0) groupRoom = paneRoom;
+    }
+    // АБСОЛЮТНЫЙ предел по видимой ширине ОКНА: правый край группы (target+room)
+    // не должен уезжать за границу окна. widget_3->width() может быть больше
+    // реально видимой области (раскладка «распирает» строку), поэтому жёстко
+    // ограничиваем groupRoom так, чтобы ✕ закрытия панели всегда была в кадре.
+    {
+        const int winRight = ui->widget_3->mapFromGlobal(
+            QPoint(this->width() - kRowSideMargin, 0)).x();
+        if (winRight > target) {
+            const int screenRoom = winRight - target;
+            if (screenRoom > 0) groupRoom = qMin(groupRoom, screenRoom);
+        }
+    }
+
+    // 5. Первый проход — измеряем ФАКТИЧЕСКИЕ ширины фиксированных элементов
+    //    (sizeHint у QLabel может быть меньше реального минимума по тексту).
+    //
+    //    Вертикальное центрирование — по ПОЛНОЙ высоте строки kWidget3H (см.
+    //    placeKids ниже): группа занимает всю высоту widget_3 (y=0, h=kWidget3H),
+    //    поэтому дети центрируются ровно, как в левой панели.
+
+    // Замыкающий элемент распорки — ТОЛЬКО ✕ закрытия панели (m_btnCloseRightPane).
+    // Берём его явно, а не kids.last(): если бы close-pane оказался скрыт, «хвостом»
+    // стало бы комбо функций и притянулось бы к правому краю поверх файлового.
+    QWidget *tailBtn = (m_btnCloseRightPane && !m_btnCloseRightPane->isHidden())
+                           ? m_btnCloseRightPane : nullptr;
+    QList<QWidget*> headKids = kids;
+    if (tailBtn) headKids.removeOne(tailBtn);
+    const auto widgetWidthFor = [&](QWidget *w, int comboW) -> int {
+        const bool isCombo = (w == m_rightFileComboBox || w == m_rightFuncComboBox);
+        if (isCombo) return comboW;
+        int wFixed = (w->minimumWidth() == w->maximumWidth()) ? w->minimumWidth() : 0;
+        return qMax(wFixed, qMax(w->sizeHint().width(), w->minimumSizeHint().width()));
+    };
+
+    int fixedActual = 0;
+    auto placeKids = [&](int comboW) -> int {
+        fixedActual = 0;
+        int x = 0;
+        // Центрируем по фактической высоте группы (для правой группы = kWidget3H,
+        // чтобы ↺/↻, комбо и ✕ стояли ровно по центру строки, как в левой панели).
+        const int realH = kWidget3H;
+        // Кнопки Undo/Redo: дополнительная «воздушная» разметка (как в левой
+        // панели) — Undo на 1px вправо, между Undo/Redo и после Redo по 1px.
+        QWidget *undoBtn = headKids.value(0, nullptr);
+        QWidget *redoBtn = headKids.value(1, nullptr);
+        QWidget *afterRedo = headKids.value(2, nullptr);
+        for (QWidget *w : headKids) {
+            const bool isCombo = (w == m_rightFileComboBox || w == m_rightFuncComboBox);
+            const int ww = widgetWidthFor(w, comboW);
+            int wh;
+            if (isCombo) {
+                wh = qMin(w->sizeHint().height(), kRowItemH);
+            } else {
+                // Фактическая высота: у fixed-size кнопок берём заданный размер
+                // (↺/↻ = 28, ✕ = 22), иначе sizeHint — чтобы центрировать точно.
+                int hFixed = (w->minimumHeight() == w->maximumHeight()) ? w->minimumHeight() : 0;
+                wh = qMax(hFixed, qMax(16, w->sizeHint().height()));
+                if (wh > kRowItemH) wh = kRowItemH;
+            }
+            // Дополнительный зазор ПЕРЕД текущим виджетом (сверх обычного):
+            //  +1 перед Undo (сдвиг вправо), +1 перед Redo (между Undo/Redo),
+            //  +1 перед элементом после Redo (после Redo).
+            int extraBefore = 0;
+            if (w == undoBtn)                     extraBefore += 1;
+            else if (w == redoBtn)                extraBefore += 1;
+            else if (afterRedo && w == afterRedo) extraBefore += 1;
+            x += extraBefore;
+            const int wy = qMax(0, (realH - wh) / 2);
+            w->setGeometry(x, wy, ww, wh);
+            if (!isCombo) fixedActual += ww;
+            fixedActual += extraBefore;   // «воздух» тоже съедает место группы
+            x += ww + kGapInGroup;
+        }
+        // Замыкающая кнопка — у правого края (распорка справа от «функции»).
+        if (tailBtn) {
+            const int tw = widgetWidthFor(tailBtn, comboW);
+            const int tailX = qMax(x, groupRoom - tw);
+            int th = qMin(22, kRowItemH);
+            const int ty = qMax(0, (realH - th) / 2);
+            tailBtn->setGeometry(tailX, ty, tw, th);
+            x = qMax(x, tailX + tw + kGapInGroup);
+        }
+        return qMax(0, x - kGapInGroup);
+    };
+    placeKids(kComboMinW);
+
+    // 6. Комбо делят остаток после фиксированных элементов и зазоров. Если даже
+    //    минимум не влезает — сжимаем, чтобы ✕ панели остался в кадре.
+    const int combosRoom = groupRoom - fixedActual - gapsTotal;
+    int comboW = qBound(kComboMinW, combosRoom / 2, kComboMaxW);
+    if (combosRoom < 2 * kComboMinW)
+        comboW = qMax(20, combosRoom / 2);
+    if (m_rightFileComboBox) {
+        m_rightFileComboBox->setMinimumWidth(comboW);
+        m_rightFileComboBox->setMaximumWidth(comboW);
+    }
+    if (m_rightFuncComboBox) {
+        m_rightFuncComboBox->setMinimumWidth(comboW);
+        m_rightFuncComboBox->setMaximumWidth(comboW);
+    }
+    // Гарантия «всё влезает»: если с этой шириной комбо группа всё ещё шире
+    // отведённого места — пошагово ужимаем комбо, пока всё (включая ✕ панели)
+    // не поместится в кадр.
+    for (int guard = 0; guard < 40; ++guard) {
+        const int total = placeKids(comboW);
+        if (total <= groupRoom) break;
+        const int overflow = total - groupRoom;
+        const int next = qMax(20, comboW - qMax(1, (overflow + 1) / 2));
+        if (next >= comboW) break;
+        comboW = next;
+        if (m_rightFileComboBox) {
+            m_rightFileComboBox->setMinimumWidth(comboW);
+            m_rightFileComboBox->setMaximumWidth(comboW);
+        }
+        if (m_rightFuncComboBox) {
+            m_rightFuncComboBox->setMinimumWidth(comboW);
+            m_rightFuncComboBox->setMaximumWidth(comboW);
+        }
+    }
+    // 7. Второй проход — раскладка с точной шириной комбо и фактическая ширина.
+    const int wanted = qMin(placeKids(comboW), groupRoom);
+
+    // Группа занимает ВСЮ высоту строки (kWidget3H), от самого верха widget_3:
+    // так её дети центрируются по вертикали ровно как в левой панели, а не
+    // «просаживаются» к низу из-за неверного groupY.
+    m_rightToolbarGroup->setGeometry(target, 0,
+                                     wanted, kWidget3H);
+    m_rightToolbarGroup->raise();
+}
+
+// Полоса кнопок статусбара («Терминал», «Поиск по коду», «ИИ-Ассистент»)
+// стоит вплотную СПРАВА от панели «Проекты и файлы»: её левый край = правая
+// граница дока, высота = высоте статусбара. Полоса — прямой дочерний виджет
+// QStatusBar и позиционируется вручную (в layout не добавлена), поэтому не
+// сдвигает временные сообщения showMessage().
+void Neuro_programm::updateStatusBarButtonsGeometry()
+{
+    if (!isUiAlive()) return;
+    if (!m_statusButtonsBar || !ui || !ui->statusbar) return;
+
+    const int barHeight = ui->statusbar->height();
+    const int barWidth  = ui->statusbar->width();
+    if (barHeight <= 0 || barWidth <= 0) return;
+
+    // Левый край полосы = правый край дока «Проекты и файлы»; если док скрыт
+    // или плавает — полоса прижимается к левому краю статусбара.
+    int leftX = 0;
+    if (ui->leftDockWidget && ui->leftDockWidget->isVisible()
+            && !ui->leftDockWidget->isFloating()) {
+        const QPoint dockRightGlobal = ui->leftDockWidget->mapToGlobal(
+                    QPoint(ui->leftDockWidget->width(), 0));
+        leftX = ui->statusbar->mapFromGlobal(dockRightGlobal).x();
+    }
+    leftX = qBound(0, leftX, barWidth);
+
+    m_statusButtonsBar->setGeometry(leftX, 0, qMax(0, barWidth - leftX), barHeight);
+    m_statusButtonsBar->raise();
 }
 
 void Neuro_programm::adjustComboPopupWidth(QComboBox *combo)
@@ -11804,6 +13831,9 @@ void Neuro_programm::resizeEvent(QResizeEvent *event)
     // После изменения размера окна пересчитываем левый отступ строки widget_3,
     // чтобы комбобокс оставался выровненным по левому краю treeView.
     this->updateWidget3Padding();
+
+    // Выравниваем полосу кнопок статусбара по левой панели «Проекты и файлы».
+    this->updateStatusBarButtonsGeometry();
 
     // КРИТИЧЕСКИ ВАЖНО: пока окно максимизировано (или находится в переходном
     // состоянии maximize/normal/fullscreen), ЛЮБОЙ setGeometry()/move() ломает
@@ -12074,6 +14104,9 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
     if (ui->openFilesListWidget) ui->openFilesListWidget->blockSignals(true);
 
     this->setIDEInStartMode(false);
+    // Видимость навигатора функций здесь ещё не определена: страница документа
+    // создаётся ниже, и стек на неё ещё не переключён. Окончательно видимость
+    // выставляется после addWidget/setCurrentIndex — в updateFunctionNavigator().
 
     // Создаем контейнер-страницу для stackedWidget
     QWidget *newPage = new QWidget(ui->centralStackedWidget);
@@ -12120,6 +14153,11 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
             editor->document()->blockSignals(false);
         }
         editor->blockSignals(false);
+
+        // Текст загружен при заблокированных сигналах, поэтому textChanged не
+        // дошёл до updateFoldingData() и маркеры сворачивания [+]/[-] не были
+        // построены (в жёлобе нечего рисовать). Пересчитываем явно.
+        editor->updateFoldingData();
 
         // --- МОСТ СВЯЗИ ДЛЯ ДОКУМЕНТАЦИИ И ХОВЕРА ---
         connect(editor, &CodeEditor::documentationRequested, this, [this](const QString &path, int line, int col) {
@@ -12179,7 +14217,10 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
             if (this->m_symbolsDebounce) this->m_symbolsDebounce->start();
         });
         connect(editor, &CodeEditor::cursorPositionChanged, this, &Neuro_programm::updateCursorPositionIndicator);
-        this->updateFunctionNavigator(editor);
+        // Наполнение навигатора — ЗДЕСЬ, а видимость/позиция — после добавления
+        // страницы в стек (ниже), иначе видимость комбо не определилась бы:
+        // страница ещё не является текущей и leftPaneDocumentPath() пуст.
+        populateFunctionCombo(ui->comboDevice, editor);
 
         QTimer::singleShot(150, this, [editor]() {
             if (editor) {
@@ -12209,6 +14250,11 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
     // ШАГ 4: Добавляем готовую страницу в стек окон интерфейса
     int newPageIndex = ui->centralStackedWidget->addWidget(newPage);
     ui->centralStackedWidget->setCurrentIndex(newPageIndex);
+
+    // Навигатор по функциям: страница уже текущая, документ определён —
+    // наполняем и ПОКАЗЫВАЕМ комбо (в однопанельном режиме он скрыт только
+    // до появления реального документа).
+    this->updateFunctionNavigator(editor);
 
     // ШАГ 5: Синхронизация с выпадающим списком файлов (fileComboBox)
     if (ui->fileComboBox) {
@@ -12270,10 +14316,21 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
     if (ui->btnCloseFile) {
         ui->btnCloseFile->setEnabled(true);
     }
-    if (ui && ui->cursorPosLabel) {
-        ui->cursorPosLabel->show();
-    }
     this->updateCursorPositionIndicator();
+
+    // Первый (или новый) файл открыт: ширина дока/дерева и набор документов
+    // изменились — сразу пересчитываем раскладку шапки, иначе группа
+    // Undo/Redo/файл/✕/функции остаётся на геометрии «до файла».
+    this->updateCloseFileButtonState();
+    this->updateWidget3Padding();
+    // Ширина дока/редактора финализируется не в этом проходе (появляется
+    // комбо функций, переразложен сплиттер) — повторяем раскладку на следующем
+    // цикле событий. Тот же приём, что в updateFunctionNavigator() и при
+    // закрытии последнего файла; он убирает последний кадр «наезда» функций.
+    QTimer::singleShot(0, this, [this]() {
+        if (!isUiAlive()) return;
+        this->updateWidget3Padding();
+    });
 
     if (editor) {
         editor->setFocus();
@@ -12710,6 +14767,8 @@ void Neuro_programm::closeEvent(QCloseEvent *event)
         std::cout << "[УСПЕХ] Быстрый выход завершен." << std::endl;
         std::cout.flush();
         std::system("sync"); // Сбрасываем кэш файловой системы Linux
+        // Окно закрывается: отложенные слоты придут после delete ui.
+        m_shuttingDown = true;
         event->accept();
         return;
     }
@@ -12895,6 +14954,9 @@ void Neuro_programm::closeEvent(QCloseEvent *event)
     std::cout.flush();
 
     std::system("sync"); // Принудительно сбрасываем секторы кэша Linux Arch на диск
+    // Окно закрывается: отложенные слоты (singleShot с this) придут после
+    // delete ui в деструкторе — для них ставим «стоп».
+    m_shuttingDown = true;
     event->accept();
 }
 
@@ -12928,7 +14990,7 @@ void Neuro_programm::checkAndCreateVenvAsync(const QString &projectPath, bool is
         searchDir.cdUp();
     }
     if (templateReqPath.isEmpty() || !QFile::exists(templateReqPath)) {
-        templateReqPath = "/home/elf/pyTorch-Studio/projects/z1/requirements.txt";
+        templateReqPath = "/home/elf/zcc/z1/requirements.txt";
     }
 
     QDir cleanDir(projectPath);
@@ -13022,7 +15084,7 @@ void Neuro_programm::checkAndCreateVenvAsync(const QString &projectPath, bool is
                 if (!searchDir.cdUp()) break;
             }
             if (templateReqPath.isEmpty() || !QFile::exists(templateReqPath)) {
-                templateReqPath = "/home/elf/pyTorch-Studio/projects/z1/requirements.txt";
+                templateReqPath = "/home/elf/zcc/z1/requirements.txt";
             }
 
 
@@ -13160,6 +15222,9 @@ void Neuro_programm::changeEvent(QEvent *event)
         // Пока KWin/компоситор не закончит переход maximize/normal/fullscreen,
         // запрещаем любые изменения геометрии окна в resizeEvent().
         m_geometryTransition = true;
+        // Кнопка «Развернуть» становится «Восстановить» (и наоборот) при любом
+        // способе смены состояния: наша кнопка, системное меню, KWin, хоткей.
+        syncTitleBarMaximizeGlyph();
         QTimer::singleShot(0, this, [this]() {
             m_geometryTransition = false;
             this->applyScreenWidthGuard();
@@ -13436,52 +15501,36 @@ bool Neuro_programm::nativeEvent(const QByteArray &eventType, void *message, qin
 }
 
 // 1. НАЖАТИЕ МЫШИ И ДВОЙНОЙ ЩЕЛЧОК
+// Кастомная шапка живёт на QToolBar и перехватывает мышь раньше окна, поэтому
+// события клиента приходят из Neuro_programm::eventFilter (см. блок
+// «КАСТОМНАЯ ШАПКА»). Здесь оставлены только отладочные точки входа окна:
+// они не должны дублировать разворот (иначе двойной клик срабатывает дважды).
 void Neuro_programm::mousePressEvent(QMouseEvent *event)
 {
-    if (event->button() == Qt::LeftButton)
-    {
-        // Ловим строго ДВОЙНОЙ КЛИК ядра Qt
-        if (event->type() == QEvent::MouseButtonDblClick)
-        {
-            QPoint localPos = event->pos();
-            // Если кликнули в районе верхней шапки приложения
-            if (localPos.y() >= 0 && localPos.y() <= 100)
-            {
-                if (this->isMaximized()) {
-                    this->showNormal();   // Сжимаем в окно
-                } else {
-                    this->showMaximized(); // Разворачиваем во весь экран
-                }
-                event->accept();
-                this->m_isDragging = false; // Страховка от залипания
-                return;
-            }
+    if (event->button() == Qt::LeftButton) {
+        if (handleTitleBarMouse(this, this, event)) {
+            event->accept();
+            return;
         }
     }
     QMainWindow::mousePressEvent(event);
 }
 
-
-// 2. ФИЗИЧЕСКОЕ ПЛАВНОЕ ПЕРЕМЕЩЕНИЕ ОКНА
 void Neuro_programm::mouseMoveEvent(QMouseEvent *event)
 {
-    // Если левая кнопка зажата в шапке и мы потащили мышь
-    if (this->m_isDragging && (event->buttons() & Qt::LeftButton))
-    {
-        // Двигаем окно в новые координаты с учетом сохраненной дельты
-        this->move(event->globalPosition().toPoint() - this->m_dragPosition);
-        event->accept();
-        return;
+    if (event->buttons() & Qt::LeftButton) {
+        if (handleTitleBarMouse(this, this, event)) {
+            event->accept();
+            return;
+        }
     }
     QMainWindow::mouseMoveEvent(event);
 }
 
-// 3. ОТПУСКАНИЕ МЫШИ
 void Neuro_programm::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (event->button() == Qt::LeftButton) {
-        this->m_isDragging = false; // Сбрасываем флаг перетаскивания
-    }
+    if (event->button() == Qt::LeftButton)
+        this->m_isDragging = false; // Страховка от залипания
     QMainWindow::mouseReleaseEvent(event);
 }
 
@@ -14372,18 +16421,55 @@ QString Neuro_programm::getActivePaneFilePath() const
     return QString();
 }
 
+// Служебные страницы стека не являются документами: на них нет текстового
+// файла и координат курсора показывать нечего.
+static bool isServiceDocumentPath(const QString &path)
+{
+    return path.isEmpty()
+        || path == QLatin1String("MAIN_SCREEN")
+        || path == QLatin1String("AI_CHAT_SCREEN")
+        || path == QLatin1String("JETBRAINS_PLACEHOLDER")
+        || path == QLatin1String("<нет документа>");
+}
+
+bool Neuro_programm::hasOpenTextDocument() const
+{
+    if (!this->isUiAlive()) return false;
+    if (!ui || !ui->centralStackedWidget) return false;
+
+    // Активна правая половина сплита — документ определяется её редактором.
+    if (isRightPaneActive()) {
+        if (!this->rightEditor) return false;
+        const QString rightPath = this->getActivePaneFilePath();
+        return !rightPath.isEmpty() && !isServiceDocumentPath(rightPath);
+    }
+
+    // ВАЖНО: источник истины — ТЕКУЩАЯ СТРАНИЦА СТЕКА, а не m_activeEditor.
+    // m_activeEditor может указывать на редактор уже закрытой страницы
+    // (или на неактивную панель), из-за чего после закрытия/повторного
+    // открытия файла комбо функций считалось бы «скрытым».
+    const int idx = ui->centralStackedWidget->currentIndex();
+    if (idx <= 1) return false;           // 0/1 — служебные экраны
+    QWidget *page = ui->centralStackedWidget->currentWidget();
+    if (!page) return false;
+
+    const QString pagePath = page->objectName().trimmed();
+    if (isServiceDocumentPath(pagePath)) return false;
+
+    // Признак документа: на странице есть редактор кода.
+    // (objectName бывает относительным путём — по нему одному судить нельзя.)
+    return page->findChild<CodeEditor*>() != nullptr
+           || (!pagePath.isEmpty() && QFileInfo(pagePath).isAbsolute());
+}
+
 void Neuro_programm::syncActivePaneTitle()
 {
+    if (!isUiAlive()) return;
     if (!this->docMgr) return;
-
     const QString activePath = getActivePaneFilePath();
 
     // Служебные страницы не являются документами и не должны попадать в «Открытые документы»
-    const bool isServicePage = activePath.isEmpty()
-                               || activePath == QStringLiteral("MAIN_SCREEN")
-                               || activePath == QStringLiteral("AI_CHAT_SCREEN")
-                               || activePath == QStringLiteral("JETBRAINS_PLACEHOLDER")
-                               || activePath == QStringLiteral("<нет документа>");
+    const bool isServicePage = isServiceDocumentPath(activePath);
 
     // Файл, открытый только в правой панели, должен присутствовать в «Открытые документы»
     if (!isServicePage) {
@@ -14399,11 +16485,252 @@ void Neuro_programm::syncActivePaneTitle()
 
     // Навигаторы по функциям следуют за панелями (левая / правая половина сплита)
     this->refreshFunctionNavigators();
+
+    // Визуальный индикатор активной панели сплита (полоска + приглушение шапки)
+    this->updateActivePaneIndicator();
+
+    // Координаты курсора в статусбаре следуют за активным документом:
+    // при закрытии последнего файла / уходе на служебный экран метка прячется.
+    this->updateCursorPositionIndicator();
 }
 
-void Neuro_programm::bindRightEditorToPath(const QString &absoluteFilePath)
+// Визуальный индикатор активной панели сплит-режима.
+//
+// Два согласованных сигнала, которые сразу показывают, куда пойдёт ввод с
+// клавиатуры и где откроется следующий файл:
+//   1) тонкая акцентная полоска (3px, Breeze-синий) у ВЕРХНЕГО края активного
+//      редактора;
+//   2) лёгкое приглушение (opacity ~0.55) заголовка НЕактивной панели.
+//
+// Индикация включается ТОЛЬКО в сплит-режиме: в однопанельном режиме полоски
+// скрыты, а обе шапки — в полной яркости (лишних визуальных сигналов нет).
+void Neuro_programm::updateActivePaneIndicator()
 {
-    this->m_rightEditorPath = absoluteFilePath.trimmed();
+    if (!isUiAlive()) return;
+    if (!ui) return;
+
+    const bool splitActive = this->btnSplitScreen && this->btnSplitScreen->isChecked()
+                             && !this->rightEditor.isNull();
+    const bool rightActive = splitActive && isRightPaneActive();
+
+    // Панели-хозяева полосок: левая половина сплиттера и правый контейнер.
+    QWidget *leftPane  = (ui->mainHorizontalSplitter && ui->mainHorizontalSplitter->count() > 0)
+                             ? ui->mainHorizontalSplitter->widget(0)
+                             : ui->centralStackedWidget;
+    QWidget *rightPane = ui->widgetRightCharts;
+
+    // Ленивое создание полосок и подписка на ресайз панелей, чтобы полоска
+    // всегда прилегала к верхнему краю на всю ширину активной панели.
+    auto ensureStrip = [this](QWidget *&strip, QWidget *pane) -> QWidget* {
+        if (!pane) return nullptr;
+        if (!strip) {
+            strip = new QWidget(pane);
+            strip->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            strip->setStyleSheet(QStringLiteral(
+                "background-color: #3daee9;"));  // kSidebarActiveAccent (Breeze)
+        } else if (strip->parentWidget() != pane) {
+            // Панель-хозяин сменилась (например, стек ↔ половина сплиттера) —
+            // перевешиваем полоску, чтобы она не осталась на старом виджете.
+            strip->setParent(pane);
+        }
+        if (pane) pane->installEventFilter(this);
+        return strip;
+    };
+    QWidget *stripL = ensureStrip(m_accentLeft, leftPane);
+    QWidget *stripR = ensureStrip(m_accentRight, rightPane);
+
+    // Позиционируем полоску: 3px вдоль верхнего края панели на всю ширину.
+    auto placeStrip = [](QWidget *strip, QWidget *pane) {
+        if (!strip || !pane) return;
+        strip->setGeometry(0, 0, pane->width(), 3);
+        strip->raise();
+    };
+
+    if (!splitActive) {
+        if (stripL) stripL->hide();
+        if (stripR) stripR->hide();
+    } else {
+        if (stripL) { placeStrip(stripL, leftPane);  stripL->setVisible(!rightActive); }
+        if (stripR) { placeStrip(stripR, rightPane); stripR->setVisible(rightActive);  }
+    }
+
+    // Лёгкое приглушение заголовка НЕактивной панели. Шапки — m_fileControlsGroup
+    // (левая) и m_rightToolbarGroup (правая). На активной — полная яркость.
+    auto setHeaderDim = [](QWidget *header, bool dim) {
+        if (!header) return;
+        if (dim) {
+            auto *eff = qobject_cast<QGraphicsOpacityEffect*>(header->graphicsEffect());
+            if (!eff) {
+                eff = new QGraphicsOpacityEffect(header);
+                eff->setOpacity(0.55);
+                header->setGraphicsEffect(eff);
+            } else {
+                eff->setOpacity(0.55);
+            }
+        } else {
+            if (qobject_cast<QGraphicsOpacityEffect*>(header->graphicsEffect()))
+                header->setGraphicsEffect(nullptr);
+        }
+    };
+    if (!splitActive) {
+        setHeaderDim(m_fileControlsGroup, false);
+        setHeaderDim(m_rightToolbarGroup, false);
+    } else {
+        setHeaderDim(m_fileControlsGroup,   rightActive);   // левая тускнеет, если активна правая
+        setHeaderDim(m_rightToolbarGroup,  !rightActive);   // правая тускнеет, если активна левая
+    }
+
+    // Доступность ✕ файла следует за состоянием шапки: в неактивной
+    // (приглушённой) шапке кнопка погашена и залита серым — файл закрывается
+    // только в активной панели. Вне сплита левая ✕ живёт по обычным правилам
+    // (её состояние не трогаем — им управляют syncDocumentManagerUi и др.).
+    if (splitActive) {
+        ui->btnCloseFile->setEnabled(!rightActive);
+    }
+    if (this->m_btnRightCloseFile) {
+        this->m_btnRightCloseFile->setEnabled(
+            splitActive && rightActive && !this->m_rightEditorPath.trimmed().isEmpty());
+    }
+}
+
+// Шапка считается неактивной, если updateActivePaneIndicator() её приглушил
+// (QGraphicsOpacityEffect с opacity 0.55). Вне сплита приглушения нет никогда,
+// поэтому в однопанельном режиме метод всегда возвращает false.
+bool Neuro_programm::isPaneHeaderDimmed(QWidget *header) const
+{
+    if (!header) return false;
+    if (!this->btnSplitScreen || !this->btnSplitScreen->isChecked()) return false;
+
+    auto *eff = qobject_cast<QGraphicsOpacityEffect*>(header->graphicsEffect());
+    return eff && eff->opacity() < 0.9;
+}
+
+QString Neuro_programm::leftPaneDocumentPath() const
+{
+    if (!ui || !ui->centralStackedWidget) return QString();
+
+    // В однопанельном режиме документами считаются только реальные страницы:
+    // индекс 0/1 и плейсхолдер шорткатов — служебные экраны.
+    const int currentIndex = ui->centralStackedWidget->currentIndex();
+    if (currentIndex == 0 || currentIndex == 1) return QString();
+
+    QWidget *page = ui->centralStackedWidget->currentWidget();
+    if (!page) return QString();
+
+    const QString path = page->objectName().trimmed();
+    if (path.isEmpty()
+            || path == QStringLiteral("MAIN_SCREEN")
+            || path == QStringLiteral("AI_CHAT_SCREEN")
+            || path == QStringLiteral("JETBRAINS_PLACEHOLDER")
+            || path == QStringLiteral("<нет документа>")) {
+        return QString();
+    }
+    return QFileInfo(path).isAbsolute() ? path : QString();
+}
+
+// Единая точка закрытия файла по кнопке ✕.
+//
+// Алгоритм (согласован с пользователем):
+//   1. ✕ нажата в конкретной шапке;
+//   2. определяем панель-хозяина этой шапки (левая / правая);
+//   3. закрываем файл ТОЛЬКО в этой панели.
+//
+// Неактивная (приглушённая) шапка не должна закрывать ничего: сначала
+// пользователь активирует панель кликом в тело редактора. В UI кнопка при
+// этом уже disabled — здесь страховка для программных вызовов.
+void Neuro_programm::closePaneFileFor(QWidget *headerWidget)
+{
+    if (!ui || !ui->centralStackedWidget) return;
+
+    // Источник по умолчанию — левая шапка (равносильно прежнему поведению
+    // однопанельного режима).
+    QWidget *header = headerWidget ? headerWidget : m_fileControlsGroup;
+    const bool rightHeader = (header == m_rightToolbarGroup);
+
+    // 1. Неактивная шапка ничего не закрывает.
+    if (isPaneHeaderDimmed(header)) {
+        if (ui->statusbar) {
+            ui->statusbar->showMessage(
+                QStringLiteral("Сначала активируйте панель кликом в её текст"), 3000);
+        }
+        return;
+    }
+
+    // 2. Правая ✕: закрывает только правый редактор, документ остаётся слева.
+    if (rightHeader) {
+        const bool splitActive = this->btnSplitScreen && this->btnSplitScreen->isChecked()
+                                 && !this->rightEditor.isNull();
+        if (!splitActive || this->m_rightEditorPath.trimmed().isEmpty()) {
+            if (ui->statusbar) {
+                ui->statusbar->showMessage(
+                    QStringLiteral("В правой панели нет открытого файла"), 3000);
+            }
+            return;
+        }
+        this->closeRightPaneFile();
+        return;
+    }
+
+    // 3. Левая ✕: закрывает документ левой панели по её пути.
+    this->onCloseFileButtonClicked();
+}
+
+// Закрывает файл ТОЛЬКО в правой панели сплит-режима: очищает правый редактор
+// и сбрасывает его привязку к файлу, НЕ трогая левую панель и документ в стеке.
+// Так ✕ в правой шапке закрывает «свой» файл, а ✕ в левой — «свой».
+void Neuro_programm::closeRightPaneFile()
+{
+    if (!this->rightEditor) return;
+
+    // Освобождаем привязку пути (чтобы LSP/сохранение не писали в старый файл).
+    const QString closedPath = this->m_rightEditorPath.trimmed();
+    this->m_rightEditorPath.clear();
+    if (this->rightEditor->document()) {
+        disconnect(this->rightEditor->document(), &QTextDocument::modificationChanged,
+                   this, nullptr);
+    }
+
+    // Очищаем текст правого редактора.
+    this->rightEditor->blockSignals(true);
+    this->rightEditor->setPlainText(QString());
+    this->rightEditor->blockSignals(false);
+    // Текст очищен при заблокированных сигналах — сбрасываем и данные
+    // сворачивания, чтобы в жёлобе не остались маркеры закрытого файла.
+    this->rightEditor->updateFoldingData();
+    if (this->rightEditor->document()) {
+        this->rightEditor->document()->setModified(false);
+    }
+    this->rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor")); // не слать LSP мусорный URI
+    this->rightEditor->currentFilePath.clear();
+
+    // Правка правой панели больше никому не принадлежит: если файл остался
+    // открытым слева, состояние модификации берётся из левого документа.
+    if (this->docMgr && !closedPath.isEmpty()) {
+        this->docMgr->clearModifiedState(closedPath);
+    }
+
+    // Сбрасываем комбо файла правой панели на первый элемент,
+    // не вызывая повторную загрузку файла (signals заблокированы).
+    if (this->m_rightFileComboBox && this->m_rightFileComboBox->count() > 0) {
+        this->m_rightFileComboBox->blockSignals(true);
+        this->m_rightFileComboBox->setCurrentIndex(0);
+        this->m_rightFileComboBox->blockSignals(false);
+    }
+
+    // Правая панель больше не активна — активность возвращается левой.
+    this->m_activeEditor = nullptr;
+
+    // Файл мог остаться открытым в левой панели — документ НЕ удаляем из
+    // «Открытых документов», только обновляем UI.
+    this->refreshFunctionNavigators();
+    this->updateUndoRedoButtons();
+    this->syncActivePaneTitle();
+    this->relocateSearchPanelToActiveEditor(false);
+}
+
+
+void Neuro_programm::bindRightEditorToPath(const QString &absoluteFilePath)
+{    this->m_rightEditorPath = absoluteFilePath.trimmed();
 
     if (!this->rightEditor) return;
 
@@ -14432,6 +16759,16 @@ void Neuro_programm::bindRightEditorToPath(const QString &absoluteFilePath)
                     this->syncActivePaneTitle();
                 }
             });
+
+        // Доступность Undo/Redo правой панели меняется вместе с историей правок.
+        disconnect(this->rightEditor->document(), &QTextDocument::undoAvailable,
+                   this, nullptr);
+        connect(this->rightEditor->document(), &QTextDocument::undoAvailable,
+                this, [this](bool) { this->updateUndoRedoButtons(); });
+        disconnect(this->rightEditor->document(), &QTextDocument::redoAvailable,
+                   this, nullptr);
+        connect(this->rightEditor->document(), &QTextDocument::redoAvailable,
+                this, [this](bool) { this->updateUndoRedoButtons(); });
         }
     }
 }
@@ -14605,6 +16942,8 @@ void Neuro_programm::updateCustomTitle(const QString &absoluteFilePath)
 
 void Neuro_programm::updateProjectsListFromSettings()
 {
+    // Может прийти по таймеру после закрытия окна (ui уже удалён).
+    if (!isUiAlive()) return;
     if (!ui->projectListWidget) return;
     ui->projectListWidget->clear(); // Очищаем старый список перед заполнением
 
@@ -14683,16 +17022,6 @@ void Neuro_programm::loadProjectFromSettingsList(QListWidgetItem *item)
 
 void Neuro_programm::setIDEInStartMode(bool isStartMode)
 {
-    // =========================================================================
-    // ГЛАВНЫЙ UX ТРИГГЕР НАВИГАТОРА ФУНКЦИЙ (comboDevice ПОД ФАЙЛОВЫМ МЕНЮ)
-    // =========================================================================
-    if (ui->comboDevice) {
-        // Если isStartMode равен true (файлы закрыты) -> !isStartMode станет false и скроет комбобокс.
-        // Если isStartMode равен false (файл открылся) -> !isStartMode станет true и выведет его на экран!
-        ui->comboDevice->setVisible(!isStartMode);
-    }
-    // =========================================================================
-
     if (isStartMode)
     {
         // РЕЖИМ СТАРТА:
@@ -14718,27 +17047,74 @@ void Neuro_programm::setIDEInStartMode(bool isStartMode)
             ui->centralStackedWidget->setVisible(true);
         }
     }
+
+    // =========================================================================
+    // ГЛАВНЫЙ UX ТРИГГЕР НАВИГАТОРА ФУНКЦИЙ (comboDevice ПОД ФАЙЛОВЫМ МЕНЮ)
+    // =========================================================================
+    // Видимость выставляется ПОСЛЕ переключения режима/стека (раньше блок стоял
+    // в начале функции — до setCurrentIndex(placeholder), и решение принималось
+    // по устаревшему состоянию).
+    //
+    // При входе в режим проекта видимость НЕ трогаем: openNewFileInEditor зовёт
+    // setIDEInStartMode(false) ДО создания страницы документа, когда документа
+    // ещё нет, — правило «виден при документе» схлопнуло бы комбо. Окончательно
+    // её выставляет updateFunctionNavigator() после addWidget/setCurrentIndex
+    // (и refreshFunctionNavigators() при переключениях/сбросе сплита).
+    if (isStartMode) {
+        this->syncFunctionNavigatorVisibility();
+    }
+    // =========================================================================
+}
+
+// Единая точка управления видимостью комбобокса «Навигация по функциям».
+//
+// Правило: комбо видно тогда и только тогда, когда открыт реальный документ.
+// При изменении видимости ширина шапки меняется, а дети группы раскладываются
+// вручную через setGeometry (без layout) — поэтому пересчитываем раскладку
+// отложенно, уже после смены видимости.
+void Neuro_programm::syncFunctionNavigatorVisibility()
+{
+    if (!this->isUiAlive() || !ui->comboDevice) return;
+
+    const bool wantVisible = this->hasOpenTextDocument();
+
+    if (ui->comboDevice->isHidden() == wantVisible) {
+        // Состояние действительно меняется — пересчитать раскладку после смены.
+        ui->comboDevice->setVisible(wantVisible);
+        QTimer::singleShot(0, this, [this]() {
+            if (this->isUiAlive()) this->updateWidget3Padding();
+        });
+    }
 }
 
 void Neuro_programm::updateCursorPositionIndicator()
 {
-    if (!ui->cursorPosLabel) return;
+    if (!m_statusCursorLabel) return;
 
-    QWidget *currentPage = ui->centralStackedWidget->currentWidget();
-    CodeEditor *currentEditor = currentPage ? currentPage->findChild<CodeEditor*>() : nullptr;
-    if (!currentEditor) {
-        currentEditor = qobject_cast<CodeEditor*>(currentPage);
+    // Нет открытого текстового файла (стартовый экран, ИИ-чат, всё закрыто) —
+    // координат нет, метку прячем и сбрасываем на дефолт, чтобы при следующем
+    // показе не «залипли» координаты прошлого документа.
+    if (!this->hasOpenTextDocument()) {
+        m_statusCursorLabel->setText(QStringLiteral("Стр 1, Кол 1"));
+        m_statusCursorLabel->hide();
+        return;
     }
 
-    if (currentEditor) {
-        QTextCursor cursor = currentEditor->textCursor();
-        // Единый компактный формат "Стр X, Кол Y"
-        ui->cursorPosLabel->setText(QString("Стр %1, Кол %2")
-            .arg(cursor.blockNumber() + 1)
-            .arg(cursor.columnNumber() + 1));
-        ui->cursorPosLabel->setFont(QFont(QStringLiteral("JetBrains Mono"), 9));
-        ui->cursorPosLabel->setStyleSheet(QStringLiteral("color: #475569; padding: 0 4px;"));
+    // Координаты — для АКТИВНОГО редактора (левая или правая панель сплита)
+    // либо текущей страницы стека в однопанельном режиме. Метка одна на всё
+    // окно (правый край статусбара), поэтому «независимо от панели».
+    CodeEditor *editor = getActivePaneEditor();
+    if (!editor) {
+        m_statusCursorLabel->hide();
+        return;
     }
+
+    const QTextCursor cursor = editor->textCursor();
+    // Единый компактный формат "Стр X, Кол Y"
+    m_statusCursorLabel->setText(QStringLiteral("Стр %1, Кол %2")
+        .arg(cursor.blockNumber() + 1)
+        .arg(cursor.columnNumber() + 1));
+    m_statusCursorLabel->show();
 }
 
 void Neuro_programm::updateJediStatusText(const QString &message, bool isError)
@@ -14928,22 +17304,23 @@ void Neuro_programm::navigateToSymbol(QComboBox *combo, CodeEditor *editor)
 
 void Neuro_programm::refreshFunctionNavigators()
 {
+    if (!isUiAlive()) return;
     if (!ui) return;
 
-    // 1. Левая панель — всегда свой файл
+    // 1. Левая панель — всегда свой файл.
+    // ВАЖНО: если редактора нет, НЕ затираем комбо заглушкой. Иначе любой
+    // служебный вызов (syncActivePaneTitle при переключении экранов) стирал
+    // список функций уже открытого файла, и навигатор выглядел «пропавшим».
     CodeEditor *leftEditor = getLeftPaneEditor();
-    populateFunctionCombo(ui->comboDevice, leftEditor);
-
-    // Видимость навигатора определяется наличием реального документа:
-    // какой-то код раньше вызывал hide(), после чего комбобокс мог остаться невидимым.
-    if (ui->comboDevice) {
-        const bool hasLeftDocument = leftEditor && leftEditor->isVisible();
-        if (hasLeftDocument) {
-            ui->comboDevice->show();
-        } else {
-            ui->comboDevice->hide();
-        }
+    if (leftEditor && ui->comboDevice) {
+        populateFunctionCombo(ui->comboDevice, leftEditor);
     }
+
+    // Видимость навигатора — единая точка (по факту наличия документа).
+    // Раньше проверялось leftEditor->isVisible(): при открытии первого файла
+    // страница ещё не показана, условие давало false, и комбо скрывалось —
+    // появлялось только после переключения сплита.
+    this->syncFunctionNavigatorVisibility();
 
     // 2. Правая половина сплита — только когда сплит реально открыт
     const bool splitActive = this->btnSplitScreen && this->btnSplitScreen->isChecked() && !this->rightEditor.isNull();
@@ -14970,13 +17347,23 @@ void Neuro_programm::updateFunctionNavigator(CodeEditor *editor)
     }
 
     populateFunctionCombo(ui->comboDevice, editor);
+
+    // ВИДИМОСТЬ навигатора: именно этот метод вызывается при открытии файла
+    // (openNewFileInEditor), а refreshFunctionNavigators() — нет. Без показа
+    // здесь комбо оставался скрытым setIDEInStartMode(true) до первого
+    // переключения сплита. Критерий — единый: наличие документа.
+    this->syncFunctionNavigatorVisibility();
+
+    // Появление/исчезновение навигатора функций меняет ширину тройки:
+    // пересчитываем её позицию на следующем цикле событий.
+    QTimer::singleShot(0, this, &Neuro_programm::updateWidget3Padding);
 }
 
 void Neuro_programm::updateBottomPanelGeometry()
 {
     if (!panelOther) return;
 
-    int panelHeight = 220; // Высота вашей панели терминалов (как на скриншоте)
+    int panelHeight = panel_other::kTerminalDefaultHeight; // Высота терминальной панели (250 px)
 
     // Вычисляем глобальную позицию левого нижнего угла вашего главного окна на экране
     // Чтобы панель встала аккуратно над статусбаром или в самый низ
@@ -14988,6 +17375,42 @@ void Neuro_programm::updateBottomPanelGeometry()
     int h = panelHeight;
 
     panelOther->setGeometry(x, y, w, h);
+}
+
+void Neuro_programm::openBottomPanel(panel_other::DisplayMode mode, int height)
+{
+    if (!panelOther || !mainVerticalSplitter) return;
+
+    // 1. Снимаем любые ограничения по ширине — панель занимает всю ширину сплиттера.
+    panelOther->setMinimumWidth(0);
+    panelOther->setMaximumWidth(QWIDGETSIZE_MAX);
+
+    // 2. Переключаем панель в нужный режим (внутри выставляются min/max высоты).
+    panelOther->activateMode(mode, mainVerticalSplitter);
+
+    // 3. Вычисляем высоту: в обычном режиме — запрошенная (150..320),
+    //    для обучения (заглушка) — вся доступная высота.
+    int totalH = mainVerticalSplitter->height();
+    if (totalH <= 0) totalH = this->height();
+    if (totalH <= 0) totalH = 800;
+
+    int panelH = (mode == panel_other::TrainingMode)
+            ? totalH
+            : qBound(panel_other::kTerminalMinHeight, height, panel_other::kTerminalMaxHeight);
+    int editorH = qMax(200, totalH - panelH);
+
+    // 4. АНТИ-ДЁРГАНЬЕ: сначала раскладываем сплиттер (панель ещё скрыта),
+    //    и только потом показываем виджет — плейсхолдер не перерисовывается
+    //    в промежуточном кадре и не «прыгает».
+    mainVerticalSplitter->setSizes(QList<int>({editorH, panelH}));
+
+    panelOther->setVisible(true);
+    panelOther->show();
+
+    mainVerticalSplitter->update();
+    if (ui && ui->centralwidget && ui->centralwidget->layout()) {
+        ui->centralwidget->layout()->activate();
+    }
 }
 
 void Neuro_programm::on_btnSidebarTerminal_clicked()
@@ -18880,6 +21303,12 @@ void Neuro_programm::syncDocumentManagerUi()
             }
         }
     }
+
+    // Итоговая поправка для сплита: ✕ файла в неактивной (приглушённой) шапке
+    // должна оставаться погашенной — файл закрывается только в активной панели.
+    if (this->isPaneHeaderDimmed(m_fileControlsGroup)) {
+        ui->btnCloseFile->setEnabled(false);
+    }
 }
 
 void Neuro_programm::registerNewOpenDocument(const QString& objectName, int stackedWidgetIndex)
@@ -18930,64 +21359,50 @@ void Neuro_programm::onCloseFileButtonClicked()
         return;
     }
 
-    // 1. ОПРЕДЕЛЯЕМ ЗАКРЫВАЕМЫЙ ЭЛЕМЕНТ
-    // Берем текущую выбранную строку в списке. Если строка не выделена — берем нулевую.
-    int currentRow = ui->openFilesListWidget->currentRow();
-    if (currentRow < 0 || currentRow >= ui->openFilesListWidget->count()) {
-        currentRow = 0;
-    }
-
-    QListWidgetItem *targetItem = ui->openFilesListWidget->item(currentRow);
-    if (!targetItem) {
+    // 1. ОПРЕДЕЛЯЕМ ЗАКРЫВАЕМЫЙ ЭЛЕМЕНТ — строго по ЛЕВОЙ панели.
+    //
+    // Левая ✕ закрывает файл той страницы, что показывает левый стек.
+    // Общий список «Открытые документы» для выбора цели НЕ используется:
+    // он подсвечивается по активной панели (в сплите это может быть правая),
+    // из-за чего раньше закрывался чужой файл. В списке Qt::UserRole хранит
+    // абсолютный путь, а не индекс страницы, поэтому строка списка находится
+    // по этому пути, а не по currentRow().
+    const QString targetPath = this->leftPaneDocumentPath();
+    if (targetPath.isEmpty()) {
+        if (ui->statusbar) {
+            ui->statusbar->showMessage(
+                QStringLiteral("В левой панели нет открытого файла"), 3000);
+        }
         this->syncDocumentManagerUi();
         return;
     }
 
-    QString targetFileName = targetItem->text().trimmed();
-    int targetPageIdx = targetItem->data(Qt::UserRole).toInt();
-
-    // В тексте строки может висеть маркер модификации " *" — для поиска по имени он мешает
-    QString targetDisplayName = targetFileName;
-    if (targetDisplayName.endsWith(QLatin1Char('*'))) {
-        targetDisplayName.chop(1);
-        targetDisplayName = targetDisplayName.trimmed();
-    }
-
-    // Полный путь документа хранится в Qt::UserRole у элементов списка DocumentManager.
-    // Qt::UserRole + 1 занят другими данными (индексы строк и т.п.), поэтому не используем его.
-    QString targetPath = targetItem->data(Qt::UserRole).toString().trimmed();
-
-    // У служебных элементов Qt::UserRole — это индекс страницы (число), а не путь
-    if (!QFileInfo(targetPath).isAbsolute()) {
-        targetPath.clear();
-    }
-
-    // 2. СНАЧАЛА НАХОДИМ СТРАНИЦУ ДОКУМЕНТА (до любых изменений UI).
-    //    Так мы точно знаем, что именно закрываем, и можем спросить о сохранении.
-    QWidget *widgetToRemove = nullptr;
-    if (targetPageIdx >= 0 && targetPageIdx < ui->centralStackedWidget->count()) {
-        QWidget *candidate = ui->centralStackedWidget->widget(targetPageIdx);
-        // Защита системных экранов (0, 1 и плейсхолдер)
-        if (candidate && targetPageIdx != 0 && targetPageIdx != 1 &&
-                candidate->objectName() != QStringLiteral("JETBRAINS_PLACEHOLDER")) {
-            widgetToRemove = candidate;
+    int currentRow = -1;
+    for (int r = 0; r < ui->openFilesListWidget->count(); ++r) {
+        QListWidgetItem *it = ui->openFilesListWidget->item(r);
+        if (it && it->data(Qt::UserRole).toString().trimmed() == targetPath) {
+            currentRow = r;
+            break;
         }
     }
 
-    // Если по индексу не нашли (индекс мог сместиться), ищем по пути/имени в objectName
-    if (!widgetToRemove) {
-        for (int i = ui->centralStackedWidget->count() - 1; i >= 0; --i) {
-            if (i == 0 || i == 1) continue;
-            QWidget *w = ui->centralStackedWidget->widget(i);
-            if (!w) continue;
-            const QString pagePath = w->objectName();
-            if (pagePath == QStringLiteral("JETBRAINS_PLACEHOLDER")) continue;
-            if ((!targetPath.isEmpty() && pagePath == targetPath)
-                    || pagePath == targetDisplayName
-                    || pagePath.endsWith(QLatin1Char('/') + targetDisplayName)) {
-                widgetToRemove = w;
-                break;
-            }
+    const QString targetDisplayName = QFileInfo(targetPath).fileName();
+
+    // 2. НАХОДИМ СТРАНИЦУ ДОКУМЕНТА В ЛЕВОМ СТЕКЕ (до любых изменений UI).
+    //    Так мы точно знаем, что именно закрываем, и можем спросить о сохранении.
+    //    Индекс страницы из списка больше не используем: в Qt::UserRole лежит путь.
+    QWidget *widgetToRemove = nullptr;
+    for (int i = ui->centralStackedWidget->count() - 1; i >= 0; --i) {
+        if (i == 0 || i == 1) continue;
+        QWidget *w = ui->centralStackedWidget->widget(i);
+        if (!w) continue;
+        const QString pagePath = w->objectName();
+        if (pagePath == QStringLiteral("JETBRAINS_PLACEHOLDER")) continue;
+        if (pagePath == targetPath
+                || pagePath == targetDisplayName
+                || pagePath.endsWith(QLatin1Char('/') + targetDisplayName)) {
+            widgetToRemove = w;
+            break;
         }
     }
 
@@ -19040,26 +21455,27 @@ void Neuro_programm::onCloseFileButtonClicked()
         return;
     }
 
-    // 5. УДАЛЯЕМ ИЗ СПИСКА ПО ИНДЕКСУ СТРОКИ
-    delete ui->openFilesListWidget->takeItem(currentRow);
-
-    // 6. УДАЛЯЕМ ИЗ КОМБОБОКСА: сначала строго по пути (путь — уникальный ключ),
-    //    и только затем по тексту/индексу страницы как запасной вариант.
-    ui->fileComboBox->blockSignals(true);
-    int comboIdx = -1;
-    if (!targetPath.isEmpty()) {
-        comboIdx = ui->fileComboBox->findData(targetPath);
-    }
-    if (comboIdx == -1) {
-        comboIdx = ui->fileComboBox->findText(targetDisplayName);
-    }
-    if (comboIdx == -1) {
-        for (int i = 0; i < ui->fileComboBox->count(); ++i) {
-            if (ui->fileComboBox->itemData(i).toInt() == targetPageIdx) {
-                comboIdx = i;
+    // 5. УДАЛЯЕМ ИЗ СПИСКА СТРОКУ С ЭТИМ ПУТЁМ (индекс строки не используем:
+    //    список мог быть пересортирован/пересинхронизирован активной панелью).
+    if (currentRow < 0 || currentRow >= ui->openFilesListWidget->count()) {
+        for (int r = 0; r < ui->openFilesListWidget->count(); ++r) {
+            QListWidgetItem *it = ui->openFilesListWidget->item(r);
+            if (it && it->data(Qt::UserRole).toString().trimmed() == targetPath) {
+                currentRow = r;
                 break;
             }
         }
+    }
+    if (currentRow >= 0 && currentRow < ui->openFilesListWidget->count()) {
+        delete ui->openFilesListWidget->takeItem(currentRow);
+    }
+
+    // 6. УДАЛЯЕМ ИЗ КОМБОБОКСА: сначала строго по пути (путь — уникальный ключ),
+    //    и только затем по тексту как запасной вариант.
+    ui->fileComboBox->blockSignals(true);
+    int comboIdx = ui->fileComboBox->findData(targetPath);
+    if (comboIdx == -1) {
+        comboIdx = ui->fileComboBox->findText(targetDisplayName);
     }
     if (comboIdx != -1) {
         ui->fileComboBox->removeItem(comboIdx);
@@ -19083,24 +21499,14 @@ void Neuro_programm::onCloseFileButtonClicked()
             this->m_pipPage = nullptr;
         }
 
-        // Если закрывается файл, которым владела правая панель — освобождаем её привязку
+        // Вариант B: закрываем документ ТОЛЬКО в левой панели. Если этим же
+        // файлом владела правая панель — правый редактор продолжает его
+        // показывать, поэтому привязку справа НЕ сбрасываем и запись в реестре
+        // документов сохраняем (файл всё ещё открыт).
         const QString closedPath = widgetToRemove->objectName();
-        if (!this->m_rightEditorPath.isEmpty() && this->m_rightEditorPath == closedPath) {
-            this->m_rightEditorPath.clear();
-            if (this->rightEditor && this->rightEditor->document()) {
-                disconnect(this->rightEditor->document(), &QTextDocument::modificationChanged, this, nullptr);
-            }
-            if (this->rightEditor) {
-                this->rightEditor->blockSignals(true);
-                this->rightEditor->setPlainText(QString());
-                this->rightEditor->blockSignals(false);
-                if (this->rightEditor->document()) {
-                    this->rightEditor->document()->setModified(false);
-                }
-                this->rightEditor->setObjectName(QStringLiteral("m_rightCodeEditor"));
-                this->rightEditor->currentFilePath.clear();
-            }
-        }
+        const bool rightPaneOwnsFile = !this->m_rightEditorPath.isEmpty()
+                && (this->m_rightEditorPath == targetPath
+                    || this->m_rightEditorPath == closedPath);
 
         ui->centralStackedWidget->removeWidget(widgetToRemove);
         widgetToRemove->deleteLater();
@@ -19109,14 +21515,13 @@ void Neuro_programm::onCloseFileButtonClicked()
         // оставался в m_openedFiles и снова попадал в комбобокс/список через
         // setActiveDocument()/ensureFileListed() — вплоть до имени плейсхолдера.
         //
-        // ВАЖНО: снимаем запись только если страниц с этим путём больше не осталось.
-        // Иначе (например, при «сдвоенном» пути после старых багов сплита)
-        // закрытие одной страницы уносило бы из UI и второй живой документ.
+        // ВАЖНО: снимаем запись только если страниц с этим путём больше не осталось
+        // и файл не держит правая панель сплита.
         if (this->docMgr) {
             const QString closedDocPath = !targetPath.isEmpty() ? targetPath : closedPath;
 
-            bool pathStillOpen = false;
-            if (!closedDocPath.isEmpty()) {
+            bool pathStillOpen = rightPaneOwnsFile;
+            if (!pathStillOpen && !closedDocPath.isEmpty()) {
                 for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
                     QWidget *page = ui->centralStackedWidget->widget(i);
                     if (page && page->objectName() == closedDocPath) {
@@ -19132,20 +21537,48 @@ void Neuro_programm::onCloseFileButtonClicked()
         }
     }
 
-    // 5. ПРОВЕРЯЕМ ОСТАВШИЕСЯ ФАЙЛЫ
-    if (ui->openFilesListWidget->count() > 0) {
-        // Если еще есть файлы, выбираем первый
-        ui->openFilesListWidget->setCurrentRow(0);
-        QListWidgetItem *nextItem = ui->openFilesListWidget->item(0);
-        if (nextItem) {
-            this->onOpenFileListItemDoubleClicked(nextItem);
+    // 5. ВЫБИРАЕМ, ЧТО ПОКАЗАТЬ В ЛЕВОЙ ПАНЕЛИ ПОСЛЕ ЗАКРЫТИЯ.
+    //    Раньше здесь выбирался ПЕРВЫЙ файл списка и вызывался
+    //    onOpenFileListItemDoubleClicked(), который уводил левую панель на
+    //    посторонний документ. Теперь — строго соседняя страница документа:
+    //    предыдущая, иначе следующая; если документов не осталось — плейсхолдер.
+    QWidget *leftPageAfterClose = nullptr;
+    for (int i = ui->centralStackedWidget->currentIndex(); i >= 2; --i) {
+        QWidget *w = ui->centralStackedWidget->widget(i);
+        if (w && w->objectName() != QStringLiteral("JETBRAINS_PLACEHOLDER")
+                && !w->objectName().isEmpty()) {
+            leftPageAfterClose = w;
+            break;
         }
+    }
+    if (!leftPageAfterClose) {
+        for (int i = 2; i < ui->centralStackedWidget->count(); ++i) {
+            QWidget *w = ui->centralStackedWidget->widget(i);
+            if (w && w->objectName() != QStringLiteral("JETBRAINS_PLACEHOLDER")
+                    && !w->objectName().isEmpty()) {
+                leftPageAfterClose = w;
+                break;
+            }
+        }
+    }
+    if (leftPageAfterClose) {
+        ui->centralStackedWidget->setCurrentWidget(leftPageAfterClose);
+    } else if (QWidget *placeholder =
+               ui->centralStackedWidget->findChild<QWidget*>(QStringLiteral("JETBRAINS_PLACEHOLDER"))) {
+        ui->centralStackedWidget->setCurrentWidget(placeholder);
+    }
+
+    // Если удалённый редактор был активным — активность возвращаем левой панели.
+    if (this->m_activeEditor.isNull() || this->getCurrentEditor() != this->m_activeEditor) {
+        this->m_activeEditor = nullptr;
     }
 
     // 6. СИНХРОНИЗАЦИЯ: если файлов 0, метод сам погасит кнопку, сбросит комбобокс и включит плейсхолдер
     this->syncDocumentManagerUi();
     this->relocateSearchPanelToActiveEditor(false);
     this->syncActivePaneTitle();
+    this->refreshFunctionNavigators();
+    this->updateUndoRedoButtons();
 }
 
 void Neuro_programm::resetFileControlsToDefault()
@@ -19486,41 +21919,9 @@ void Neuro_programm::clearDebugExecutionMarker()
 }
 
 void Neuro_programm::setupStatusBarWidgets() {
-    // ИСПРАВЛЕНО: Присваиваем созданную кнопку переменной класса m_statusErrorBtn, а не создаем локальную!
-    m_statusErrorBtn = new QToolButton(this);
-    m_statusErrorBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_statusErrorBtn->setStyleSheet(
-        "QToolButton {"
-        "  background: transparent;"
-        "  border: none;"
-        "  color: #BBBBBB;"
-        "  font-weight: bold;"
-        "  padding: 2px 5px;"
-        "}"
-        "QToolButton:hover {"
-        "  background-color: rgba(255,255,255,40);"
-        "  border-radius: 3px;"
-        "}"
-    );
-
-    // Устанавливаем начальное состояние
-    m_statusErrorBtn->setText("🟢 No issues");
-
-    // Добавляем в левую часть QStatusBar
-    this->statusBar()->addWidget(m_statusErrorBtn);
-
-    // АКТИВАЦИЯ КНОПКИ: Раскомментировано и добавлена защита от nullptr
-    // connect(m_statusErrorBtn, &QToolButton::clicked, this, [this]() {
-    //     // !!! ВНИМАНИЕ: Замените 'panel_errors' на имя вашей панели с таблицей ошибок !!!
-    //     if (this->panel_errors != nullptr) {
-    //         if (this->panel_errors->isVisible()) {
-    //             this->panel_errors->hide();
-    //         } else {
-    //             this->panel_errors->show();
-    //             this->panel_errors->setFocus();
-    //         }
-    //     }
-    // });
+    // Кнопка статуса проблем в левом углу статусбара УДАЛЕНА по требованию UI.
+    // Указатель остаётся nullptr, все обращения к нему защищены if (m_statusErrorBtn).
+    m_statusErrorBtn = nullptr;
 }
 Q_INVOKABLE void updateStatusBarErrors(int errCount, int warnCount);
 
@@ -19645,17 +22046,21 @@ void Neuro_programm::updateLaunchButtonVisual(const QString &mode)
         : nullptr;
     if (!btnDebug) return;
 
-    QLabel *lbl = btnDebug->findChild<QLabel*>();
+    // Подпись рисует eventFilter из свойства sidebarCaption.
+    const auto setDebugCaption = [btnDebug](const QString &text) {
+        btnDebug->setProperty("sidebarCaption", text);
+        btnDebug->update();
+    };
 
     if (mode == StudioRunMode::Execute) {
-        if (lbl) lbl->setText("Запуск");
+        setDebugCaption(QStringLiteral("Запуск"));
         btnDebug->setToolTip("Запустить скрипт (Выполнение)");
     } else if (mode == StudioRunMode::Debug) {
-        if (lbl) lbl->setText("Дебаг");
+        setDebugCaption(QStringLiteral("Дебаг"));
         btnDebug->setToolTip("Запустить отладку (Debug)");
     } else {
         // По умолчанию — Обучение
-        if (lbl) lbl->setText("Обучение");
+        setDebugCaption(QStringLiteral("Обучение"));
         btnDebug->setToolTip("Запустить пайплайн обучения модели");
     }
 }
@@ -19664,7 +22069,12 @@ void Neuro_programm::startDebugSessionLogic(bool checked)
 {
     QToolButton *sideDebugBtn = this->leftSideBarContainer
             ? this->leftSideBarContainer->findChild<QToolButton*>("Дебаг") : nullptr;
-    QLabel *sideDebugLbl = sideDebugBtn ? sideDebugBtn->findChild<QLabel*>() : nullptr;
+    // Подпись рисует eventFilter из свойства sidebarCaption.
+    const auto setDebugBtnCaption = [sideDebugBtn](const QString &text) {
+        if (!sideDebugBtn) return;
+        sideDebugBtn->setProperty("sidebarCaption", text);
+        sideDebugBtn->update();
+    };
 
     if (checked) {
         // 1. Проверка сохранения кода
@@ -19695,7 +22105,7 @@ void Neuro_programm::startDebugSessionLogic(bool checked)
             return;
         }
 
-        if (sideDebugLbl) sideDebugLbl->setText("Стоп дебаг");
+        setDebugBtnCaption(QStringLiteral("Стоп дебаг"));
         if (ui->statusbar) {
             ui->statusbar->showMessage("Режим отладки активирован. Ожидание подключения к debugpy...", 5000);
         }
@@ -19837,7 +22247,7 @@ void Neuro_programm::startDebugSessionLogic(bool checked)
         // =================================================================
         // ВЕТКА ОТКЛЮЧЕНИЯ: ПОЛЬЗОВАТЕЛЬ НАЖАЛ "СТОП ДЕБАГ"
         // =================================================================
-        if (sideDebugLbl) sideDebugLbl->setText("Дебаг");
+        setDebugBtnCaption(QStringLiteral("Дебаг"));
 
         if (this->pyDebugger) {
             this->pyDebugger->stopDebugSession();
@@ -20011,6 +22421,629 @@ void Neuro_programm::updateMinimapsVisibility(bool splitActive)
     }
 }
 
+// =============================================================================
+// Раскладка сплит-режима (1:1 / 1:2 / 2:1 / 2:2) и синхронная прокрутка
+// =============================================================================
+
+// Список всех живых редакторов-панелей сплита: rightEditor + дополнительные.
+// Удалённые (QPointer == nullptr) панели отфильтровываются.
+static QList<CodeEditor*> splitPaneEditors(const QPointer<CodeEditor> &rightEditor,
+                                            const QList<QPointer<CodeEditor>> &extra)
+{
+    QList<CodeEditor*> result;
+    if (!rightEditor.isNull()) result.append(rightEditor.data());
+    for (const QPointer<CodeEditor> &e : extra) {
+        if (!e.isNull() && !result.contains(e.data())) result.append(e.data());
+    }
+    return result;
+}
+
+// Переносит позицию прокрутки из source в target. Сравниваем не абсолютные
+// значения, а ДОЛЮ от максимума: документы панелей могут быть разной длины,
+// поэтому именно относительная позиция даёт «синхронное» пролистывание.
+void Neuro_programm::mirrorScrollPosition(CodeEditor *sourceEditor, CodeEditor *targetEditor)
+{
+    if (!sourceEditor || !targetEditor || sourceEditor == targetEditor)
+        return;
+
+    auto mirrorOne = [](QScrollBar *src, QScrollBar *dst) {
+        if (!src || !dst) return;
+        const int srcMax = src->maximum();
+        const int dstMax = dst->maximum();
+        const double fraction = srcMax > 0
+                                    ? static_cast<double>(src->value()) / srcMax
+                                    : 0.0;
+        const int target = qRound(fraction * dstMax);
+        if (dst->value() != target) dst->setValue(target);
+    };
+    mirrorOne(sourceEditor->verticalScrollBar(),   targetEditor->verticalScrollBar());
+    mirrorOne(sourceEditor->horizontalScrollBar(), targetEditor->horizontalScrollBar());
+}
+
+// Подключает сигналы прокрутки всех панелей сплита к единой синхронизации.
+// Повторный вызов безопасен: прежние соединения от тех же объектов отключаются.
+void Neuro_programm::installScrollSyncConnections()
+{
+    const QList<CodeEditor*> editors =
+        splitPaneEditors(this->rightEditor, this->m_extraEditors);
+
+    // Левая панель (стек) тоже участник синхронизации.
+    QList<CodeEditor*> all = editors;
+    if (CodeEditor *leftPane = this->getLeftPaneEditor()) {
+        if (!all.contains(leftPane)) all.append(leftPane);
+    }
+
+    for (CodeEditor *ed : std::as_const(all)) {
+        if (!ed) continue;
+        QScrollBar *vBar = ed->verticalScrollBar();
+        QScrollBar *hBar = ed->horizontalScrollBar();
+        if (vBar) {
+            disconnect(vBar, &QScrollBar::valueChanged, this, nullptr);
+            connect(vBar, &QScrollBar::valueChanged, this,
+                    [this, ed](int) { this->syncScrollFrom(ed); });
+        }
+        if (hBar) {
+            disconnect(hBar, &QScrollBar::valueChanged, this, nullptr);
+            connect(hBar, &QScrollBar::valueChanged, this,
+                    [this, ed](int) { this->syncScrollFrom(ed); });
+        }
+        // Пересчёт diff при изменении текста любой панели (с дебаунсом).
+        // ВАЖНО: НЕ отключаем чужие textChanged-коннекты (напр. навигатор
+        // функций правой панели). Ставим свой ровно один раз на редактор.
+        // Признак «уже подключён» храним НА САМОМ редакторе: внешний контейнер
+        // потребовал бы чистки по сигналу destroyed, а это обращение к полям
+        // уже разрушаемого Neuro_programm (именно оно давало SEGV при выходе).
+        if (!ed->property("diffWired").toBool()) {
+            ed->setProperty("diffWired", true);
+            // Ресивер — сам редактор: коннект автоматически снимается вместе
+            // с редактором и никогда не выполняется у разрушенного окна.
+            connect(ed, &QPlainTextEdit::textChanged, ed,
+                    [this]() {
+                        if (this->m_shuttingDown || !this->ui) return;
+                        this->scheduleSplitDiffRecompute();
+                    });
+        }
+    }
+}
+
+// Перечитывает состояние синхронного пролистывания (кнопка + флаг).
+void Neuro_programm::updateScrollSyncState()
+{
+    if (this->btnSyncScroll) {
+        QSignalBlocker blocker(this->btnSyncScroll);
+        this->btnSyncScroll->setChecked(this->m_syncScrollEnabled);
+    }
+    // Сбрасываем возможную «залипшую» защиту от рекурсии.
+    this->m_syncScrollBusy = false;
+}
+
+// Слот-реакция на прокрутку одной панели: переливает позицию во все остальные.
+void Neuro_programm::syncScrollFrom(CodeEditor *source)
+{
+    if (this->m_shuttingDown) return;
+    if (!this->m_syncScrollEnabled) return;
+    if (!this->btnSplitScreen || !this->btnSplitScreen->isChecked()) return;
+    if (!source) return;
+    if (this->m_syncScrollBusy) return; // защита от обратной рекурсии
+
+    QList<CodeEditor*> all = splitPaneEditors(this->rightEditor, this->m_extraEditors);
+    if (CodeEditor *leftPane = this->getLeftPaneEditor()) {
+        if (!all.contains(leftPane)) all.append(leftPane);
+    }
+    if (!all.contains(source)) return;
+
+    // В 1:1 с валидным diff — выравниваем по ЛОГИЧЕСКИМ строкам, чтобы
+    // добавленные/удалённые строки не «разъезжали» панели друг относительно друга.
+    const bool lineAligned = this->m_splitDiffValid
+            && this->m_splitLayout == SplitLayout::Split1x1
+            && !this->rightEditor.isNull()
+            && all.size() == 2
+            && all.contains(this->rightEditor.data());
+
+    this->m_syncScrollBusy = true;
+
+    if (lineAligned) {
+        CodeEditor *left  = this->getLeftPaneEditor();
+        CodeEditor *right = this->rightEditor.data();
+        if (left && right) {
+            const bool srcIsLeft = (source == left);
+
+            // 1. Верхняя логическая строка источника.
+            const QTextBlock srcTop = source->firstVisibleBlock();
+            const int srcLine = srcTop.isValid() ? srcTop.blockNumber() : 0;
+
+            // 2. Индекс в выровненном списке: первая пара, где строка источника >= srcLine.
+            int row = -1;
+            for (int r = 0; r < this->m_lastLineDiff.size(); ++r) {
+                const TextDiff::LinePair &lp = this->m_lastLineDiff.at(r);
+                const int lineNo = srcIsLeft ? lp.leftLine : lp.rightLine;
+                if (lineNo >= 0 && lineNo >= srcLine) { row = r; break; }
+            }
+
+            // 3. Строка цели из этой же пары (пропуская Added/Removed).
+            int targetLine = -1;
+            if (row >= 0) {
+                for (int r = row; r < this->m_lastLineDiff.size(); ++r) {
+                    const TextDiff::LinePair &lp = this->m_lastLineDiff.at(r);
+                    const int ln = srcIsLeft ? lp.rightLine : lp.leftLine;
+                    if (ln >= 0) { targetLine = ln; break; }
+                }
+            }
+
+            CodeEditor *target = srcIsLeft ? right : left;
+            if (target && targetLine >= 0) {
+                // Прокручиваем цель так, чтобы targetLine оказалась верхней видимой.
+                const QTextBlock tBlock = target->document()->findBlockByNumber(targetLine);
+                if (tBlock.isValid()) {
+                    const int topOfTarget = static_cast<int>(
+                        target->blockBoundingGeometry(tBlock).translated(target->contentOffset()).top());
+                    const int topOfFirst = static_cast<int>(
+                        target->blockBoundingGeometry(target->firstVisibleBlock())
+                            .translated(target->contentOffset()).top());
+                    const int delta = topOfTarget - topOfFirst;
+                    QScrollBar *vbar = target->verticalScrollBar();
+                    if (vbar && delta != 0) {
+                        vbar->setValue(vbar->value() + delta);
+                    }
+                }
+            }
+
+            // 4. Горизонталь — долями (одинаковая ширина/отступы у панелей).
+            auto mirrorH = [](QScrollBar *src, QScrollBar *dst) {
+                if (!src || !dst) return;
+                const int sMax = src->maximum();
+                const int dMax = dst->maximum();
+                const double f = sMax > 0 ? static_cast<double>(src->value()) / sMax : 0.0;
+                const int v = qRound(f * dMax);
+                if (dst->value() != v) dst->setValue(v);
+            };
+            mirrorH(source->horizontalScrollBar(), target->horizontalScrollBar());
+        }
+    } else {
+        for (CodeEditor *ed : std::as_const(all)) {
+            if (ed == source) continue;
+            mirrorScrollPosition(source, ed);
+        }
+    }
+
+    this->m_syncScrollBusy = false;
+}
+
+// =============================================================================
+// Diff-подсветка панелей сплита (синхронное сравнение содержимого)
+// =============================================================================
+
+// Цвета diff (светлая тема Breeze, как в PyCharm/VS Code light).
+namespace {
+const QColor kDiffAddBg      (0xC5, 0xF2, 0xC5); // строка добавлена (справа)
+const QColor kDiffRemoveBg   (0xFB, 0xCF, 0xCF); // строка удалена (слева)
+const QColor kDiffChangeBg   (0xFF, 0xF3, 0xC4); // строка изменена (обе панели)
+const QColor kDiffAddChar    (0xA8, 0xE6, 0xA3); // изменённый фрагмент-вставка
+const QColor kDiffRemoveChar (0xF2, 0xA8, 0xA8); // изменённый фрагмент-удаление
+} // namespace
+
+QList<QTextEdit::ExtraSelection> Neuro_programm::buildDiffSelections(
+        CodeEditor *editor, const QList<TextDiff::LinePair> &lines, bool leftSide) const
+{
+    QList<QTextEdit::ExtraSelection> result;
+    if (!editor || !editor->document()) return result;
+
+    QTextDocument *doc = editor->document();
+
+    auto makeFullWidth = [doc](const QTextBlock &block, const QColor &bg) {
+        QTextEdit::ExtraSelection sel;
+        sel.cursor = QTextCursor(block);
+        sel.cursor.clearSelection();
+        sel.format.setBackground(bg);
+        sel.format.setProperty(QTextFormat::FullWidthSelection, true);
+        return sel;
+    };
+
+    auto makeRange = [doc](const QTextBlock &block, int start, int len, const QColor &bg) {
+        QTextEdit::ExtraSelection sel;
+        sel.cursor = QTextCursor(block);
+        sel.cursor.setPosition(block.position() + qBound(0, start, block.length() - 1));
+        sel.cursor.setPosition(
+            block.position() + qBound(0, start + len, block.length() - 1),
+            QTextCursor::KeepAnchor);
+        sel.format.setBackground(bg);
+        return sel;
+    };
+
+    for (const TextDiff::LinePair &lp : lines) {
+        const int lineNo = leftSide ? lp.leftLine : lp.rightLine;
+        if (lineNo < 0) continue;
+        const QTextBlock block = doc->findBlockByNumber(lineNo);
+        if (!block.isValid()) continue;
+
+        switch (lp.kind) {
+        case TextDiff::LineKind::Added:
+            // Добавленные строки есть только справа: слева их нет — фон не ставим.
+            if (!leftSide) result.append(makeFullWidth(block, kDiffAddBg));
+            break;
+        case TextDiff::LineKind::Removed:
+            if (leftSide) result.append(makeFullWidth(block, kDiffRemoveBg));
+            break;
+        case TextDiff::LineKind::Changed: {
+            result.append(makeFullWidth(block, kDiffChangeBg));
+            const QList<TextDiff::CharRange> &ranges =
+                leftSide ? lp.leftChangedRanges : lp.rightChangedRanges;
+            const QColor charColor = leftSide ? kDiffRemoveChar : kDiffAddChar;
+            for (const TextDiff::CharRange &r : ranges) {
+                if (r.end > r.start) {
+                    result.append(makeRange(block, r.start, r.end - r.start, charColor));
+                }
+            }
+            break;
+        }
+        case TextDiff::LineKind::Equal:
+            break;
+        }
+    }
+    return result;
+}
+
+void Neuro_programm::clearSplitDiffHighlight()
+{
+    // При разрушении окна обращаться к панелям/скроллбарам нельзя — только
+    // очищаем собственное состояние.
+    if (!this->m_shuttingDown && this->ui) {
+        if (!this->rightEditor.isNull()) {
+            this->rightEditor->setDiffSelections({});
+            this->m_diffMarkers.remove(this->rightEditor.data());
+            this->updateOverviewMarkers(this->rightEditor.data());
+        }
+        if (CodeEditor *left = this->getLeftPaneEditor()) {
+            left->setDiffSelections({});
+            this->m_diffMarkers.remove(left);
+            this->updateOverviewMarkers(left);
+        }
+    }
+    this->m_lastLineDiff.clear();
+    this->m_splitDiffValid = false;
+}
+
+void Neuro_programm::recomputeSplitDiff()
+{
+    // Diff актуален только в двухпанельном (1:1) режиме с включённой кнопкой
+    // синхронизации и обеими живыми панелями.
+    if (!this->btnSyncScroll || !this->btnSyncScroll->isChecked()
+        || !this->btnSplitScreen || !this->btnSplitScreen->isChecked()
+        || this->m_splitLayout != SplitLayout::Split1x1
+        || this->rightEditor.isNull()) {
+        this->clearSplitDiffHighlight();
+        return;
+    }
+
+    CodeEditor *left = this->getLeftPaneEditor();
+    CodeEditor *right = this->rightEditor.data();
+    if (!left || !right) {
+        this->clearSplitDiffHighlight();
+        return;
+    }
+
+    // Требование ТЗ: панели должны показывать одноимённый файл (разные версии).
+    // Если имена файлов отличаются — подсветку не строим, только прокрутка.
+    if (!this->m_rightEditorPath.trimmed().isEmpty()) {
+        const QString rightName = QFileInfo(this->m_rightEditorPath).fileName();
+        QString leftPath = left->currentFilePath;
+        if (leftPath.isEmpty()) leftPath = left->objectName();
+        const QString leftName = QFileInfo(leftPath).fileName();
+        if (!leftName.isEmpty() && !rightName.isEmpty() && leftName != rightName) {
+            this->clearSplitDiffHighlight();
+            return;
+        }
+    }
+
+    const QString leftText  = left->toPlainText();
+    const QString rightText = right->toPlainText();
+
+    const TextDiff::Result diff = TextDiff::compute(leftText, rightText);
+    this->m_lastLineDiff = diff.lines;
+    this->m_splitDiffValid = true;
+
+    left->setDiffSelections(this->buildDiffSelections(left, diff.lines, true));
+    right->setDiffSelections(this->buildDiffSelections(right, diff.lines, false));
+
+    // Маркеры diff на вертикальных скроллбарах обеих панелей.
+    QVector<ScrollMarker> leftMarks;
+    QVector<ScrollMarker> rightMarks;
+    for (const TextDiff::LinePair &lp : diff.lines) {
+        switch (lp.kind) {
+        case TextDiff::LineKind::Added:
+            rightMarks.append({ lp.rightLine, kDiffAddChar, 2,
+                                QStringLiteral("Добавлено") });
+            break;
+        case TextDiff::LineKind::Removed:
+            leftMarks.append({ lp.leftLine, kDiffRemoveChar, 2,
+                               QStringLiteral("Удалено") });
+            break;
+        case TextDiff::LineKind::Changed:
+            if (lp.leftLine >= 0)
+                leftMarks.append({ lp.leftLine, QColor("#F4B400"), 2,
+                                   QStringLiteral("Изменено") });
+            if (lp.rightLine >= 0)
+                rightMarks.append({ lp.rightLine, QColor("#F4B400"), 2,
+                                    QStringLiteral("Изменено") });
+            break;
+        case TextDiff::LineKind::Equal:
+            break;
+        }
+    }
+    this->m_diffMarkers[left]  = leftMarks;
+    this->m_diffMarkers[right] = rightMarks;
+    this->updateOverviewMarkers(left);
+    this->updateOverviewMarkers(right);
+}
+
+void Neuro_programm::scheduleSplitDiffRecompute()
+{
+    // На выходе из приложения любые пересчёты запрещены: документы/панели уже
+    // могут быть в процессе разрушения.
+    if (this->m_shuttingDown || !this->ui) return;
+    if (!this->m_diffDebounceTimer) {
+        this->m_diffDebounceTimer = new QTimer(this);
+        this->m_diffDebounceTimer->setSingleShot(true);
+        this->m_diffDebounceTimer->setInterval(200);
+        connect(this->m_diffDebounceTimer, &QTimer::timeout, this, [this]() {
+            this->recomputeSplitDiff();
+        });
+    }
+    this->m_diffDebounceTimer->start();
+}
+
+
+// Создаёт дополнительный редактор-панель с теми же настройками, что у
+// rightEditor (шрифт, скроллбары, миникарта off, контекст-меню).
+static CodeEditor *makeSplitPaneEditor(QWidget *parent, const QString &objectName)
+{
+    CodeEditor *ed = new CodeEditor(parent);
+    ed->setMouseTracking(true);
+    if (ed->viewport()) ed->viewport()->setMouseTracking(true);
+    ed->setObjectName(objectName);
+    ed->setReadOnly(false);
+    ed->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    ed->setLineWrapMode(QPlainTextEdit::NoWrap);
+    ed->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+    ed->setMinimapEnabled(false);
+    ed->setContextMenuPolicy(Qt::CustomContextMenu);
+
+    QFont codeFont(QStringLiteral("JetBrains Mono"), 11);
+    codeFont.setStyleHint(QFont::Monospace);
+    codeFont.setFixedPitch(true);
+    ed->setFont(codeFont);
+    if (ed->document()) ed->document()->setDefaultFont(codeFont);
+    QFontMetrics fm(codeFont);
+    ed->setTabStopDistance(fm.horizontalAdvance(QLatin1Char(' ')) * 4);
+    return ed;
+}
+
+// Удаляет дочерние раскладки (сплиттеры + доп. панели) и возвращает виджеты
+// на место, чтобы затем собрать новую раскладку или вернуться к 1:1.
+void Neuro_programm::clearSplitLayoutWidgets()
+{
+    // Сбрасываем diff-подсветку и маркеры перед перестройкой панелей.
+    this->clearSplitDiffHighlight();
+
+    // Снимаем соединения прокрутки с доп. панелями (они будут удалены).
+    for (const QPointer<CodeEditor> &e : std::as_const(this->m_extraEditors)) {
+        if (e.isNull()) continue;
+        if (e->verticalScrollBar())
+            disconnect(e->verticalScrollBar(), nullptr, this, nullptr);
+        if (e->horizontalScrollBar())
+            disconnect(e->horizontalScrollBar(), nullptr, this, nullptr);
+        e->setParent(nullptr);
+        e->deleteLater();
+    }
+    this->m_extraEditors.clear();
+
+    // rightEditor возвращаем на хост (дочерние сплиттеры могли его утащить).
+    if (!this->rightEditor.isNull()) {
+        this->rightEditor->setParent(ui->widgetRightCharts);
+    }
+
+    // Удаляем дочерние сплиттеры (порядок: сначала внешний, затем ряды).
+    for (QSplitter **p : { &this->m_splitOuter, &this->m_splitTopRow, &this->m_splitBotRow }) {
+        if (*p) {
+            QSplitter *doomed = *p;
+            doomed->setParent(nullptr);
+            doomed->deleteLater();
+            *p = nullptr;
+        }
+    }
+
+    // Полностью пересобираем layout хоста: старый мог держать сплиттер.
+    if (ui && ui->widgetRightCharts) {
+        if (QLayout *old = ui->widgetRightCharts->layout()) {
+            QLayoutItem *child;
+            while ((child = old->takeAt(0)) != nullptr) {
+                if (child->widget() && child->widget() != this->rightEditor.data() &&
+                    child->widget()->parentWidget() == ui->widgetRightCharts) {
+                    child->widget()->setParent(nullptr);
+                }
+                delete child;
+            }
+            delete old;
+        }
+    }
+}
+
+// Раскладывает панели сплита по выбранной схеме внутри widgetRightCharts.
+//  1:1 — только rightEditor (прежний вид, без дочерних сплиттеров);
+//  1:2 — сверху rightEditor во всю ширину, снизу две панели 50/50;
+//  2:1 — сверху две панели 50/50, снизу панель во всю ширину;
+//  2:2 — четыре равные панели (2×2).
+void Neuro_programm::applySplitLayout(SplitLayout layout)
+{
+    if (!ui || !ui->widgetRightCharts || this->rightEditor.isNull())
+        return;
+
+    this->m_splitLayout = layout;
+    this->clearSplitLayoutWidgets();
+
+    QWidget *host = ui->widgetRightCharts;
+    if (this->rightEditor->parentWidget() != host)
+        this->rightEditor->setParent(host);
+
+    // Сколько РЕДАКТОРОВ всего нужно (включая rightEditor).
+    int totalPanes = 2;
+    switch (layout) {
+    case SplitLayout::Split1x1: totalPanes = 2; break;
+    case SplitLayout::Split1x2: totalPanes = 3; break;
+    case SplitLayout::Split2x1: totalPanes = 3; break;
+    case SplitLayout::Split2x2: totalPanes = 4; break;
+    }
+    const int extraCount = qMax(0, totalPanes - 1); // rightEditor учтён отдельно
+
+    for (int i = 0; i < extraCount; ++i) {
+        CodeEditor *ed = makeSplitPaneEditor(host,
+            QStringLiteral("m_splitPaneEditor_%1").arg(i + 1));
+        this->attachOverviewScrollBar(ed);
+        connect(ed, &CodeEditor::customContextMenuRequested,
+                ed, &CodeEditor::showEditorContextMenu);
+        if (QTextDocument *doc = ed->document()) {
+            if (!doc->findChild<PythonHighlighter*>())
+                new PythonHighlighter(doc);
+        }
+        this->m_extraEditors.append(ed);
+    }
+
+    // Заполняем новые панели тем же текстом, что и в левой (если он открыт).
+    CodeEditor *leftPane = this->getLeftPaneEditor();
+    const QString sharedText = leftPane ? leftPane->toPlainText() : QString();
+    for (const QPointer<CodeEditor> &e : std::as_const(this->m_extraEditors)) {
+        CodeEditor *ed = e.data();
+        if (!ed) continue;
+        if (!sharedText.isEmpty() && ed->toPlainText().isEmpty()) {
+            ed->setPlainText(sharedText);
+            if (ed->document()) ed->document()->setModified(false);
+            // Данные сворачивания для доп. панели сплита строим явно:
+            // setPlainText здесь может прийти с заблокированными сигналами.
+            ed->updateFoldingData();
+        }
+    }
+
+    QVBoxLayout *base = new QVBoxLayout(host);
+    base->setContentsMargins(0, 0, 0, 0);
+    base->setSpacing(0);
+
+    // 1:1 — прежний одиночный редактор на всю правую панель.
+    if (layout == SplitLayout::Split1x1) {
+        base->addWidget(this->rightEditor);
+        this->installScrollSyncConnections();
+        return;
+    }
+
+    auto makeRow = [host](const QString &name) {
+        QSplitter *row = new QSplitter(Qt::Horizontal, host);
+        row->setObjectName(name);
+        row->setChildrenCollapsible(false);
+        row->setHandleWidth(4);
+        return row;
+    };
+    auto pane = [this](int idx) -> CodeEditor* {
+        return (idx >= 0 && idx < this->m_extraEditors.size())
+                   ? this->m_extraEditors.at(idx).data() : nullptr;
+    };
+
+    QSplitter *outer = new QSplitter(Qt::Vertical, host);
+    outer->setObjectName(QStringLiteral("splitLayoutOuter"));
+    outer->setChildrenCollapsible(false);
+    outer->setHandleWidth(4);
+    this->m_splitOuter = outer;
+
+    switch (layout) {
+    case SplitLayout::Split1x2: {
+        // Верх — rightEditor во всю ширину; низ — две панели (extra0, extra1).
+        QSplitter *bot = makeRow(QStringLiteral("splitLayoutBotRow"));
+        this->m_splitBotRow = bot;
+        outer->addWidget(this->rightEditor);
+        bot->addWidget(pane(0));
+        bot->addWidget(pane(1));
+        outer->addWidget(bot);
+        break;
+    }
+    case SplitLayout::Split2x1: {
+        // Верх — две панели (extra0, extra1); низ — rightEditor во всю ширину.
+        QSplitter *top = makeRow(QStringLiteral("splitLayoutTopRow"));
+        this->m_splitTopRow = top;
+        top->addWidget(pane(0));
+        top->addWidget(pane(1));
+        outer->addWidget(top);
+        outer->addWidget(this->rightEditor);
+        break;
+    }
+    case SplitLayout::Split2x2: {
+        // Верх — extra0 + extra1; низ — extra2 + rightEditor (4 равные панели).
+        QSplitter *top = makeRow(QStringLiteral("splitLayoutTopRow"));
+        QSplitter *bot = makeRow(QStringLiteral("splitLayoutBotRow"));
+        this->m_splitTopRow = top;
+        this->m_splitBotRow = bot;
+        top->addWidget(pane(0));
+        top->addWidget(pane(1));
+        bot->addWidget(pane(2));
+        bot->addWidget(this->rightEditor);
+        outer->addWidget(top);
+        outer->addWidget(bot);
+        break;
+    }
+    default:
+        break;
+    }
+
+    base->addWidget(outer);
+
+    // Строго равные доли по вертикали и горизонтали после фактической раскладки.
+    QTimer::singleShot(0, this, [this]() {
+        if (!this->m_splitOuter) return;
+        const int h = this->m_splitOuter->height();
+        if (h > 0) {
+            const int half = (h - this->m_splitOuter->handleWidth()) / 2;
+            this->m_splitOuter->setSizes(QList<int>({half, half}));
+        }
+        for (QSplitter *row : { this->m_splitTopRow, this->m_splitBotRow }) {
+            if (!row) continue;
+            const int w = row->width();
+            if (w > 0) {
+                const int half = (w - row->handleWidth()) / 2;
+                row->setSizes(QList<int>({half, half}));
+            }
+        }
+    });
+
+    this->installScrollSyncConnections();
+}
+
+void Neuro_programm::onSplitLayoutActionTriggered(SplitLayout layout)
+{
+    // Радио-пометка выбранного пункта.
+    if (actSplit1x1) actSplit1x1->setChecked(layout == SplitLayout::Split1x1);
+    if (actSplit1x2) actSplit1x2->setChecked(layout == SplitLayout::Split1x2);
+    if (actSplit2x1) actSplit2x1->setChecked(layout == SplitLayout::Split2x1);
+    if (actSplit2x2) actSplit2x2->setChecked(layout == SplitLayout::Split2x2);
+
+    this->m_splitLayout = layout;
+
+    // Если сплит ещё не включён — включаем; обработчик toggled(true) создаст
+    // rightEditor и затем применит сохранённую раскладку.
+    if (btnSplitScreen && !btnSplitScreen->isChecked()) {
+        btnSplitScreen->setChecked(true);
+        return;
+    }
+    if (btnSplitScreen && btnSplitScreen->isChecked()) {
+        this->applySplitLayout(layout);
+    }
+}
+
+void Neuro_programm::syncSplitControlVisibility(bool splitActive)
+{
+    // Кнопки управления сплитом видны всегда: из однопанельного режима
+    // пользователь выбирает раскладку и включает пролистывание.
+    Q_UNUSED(splitActive);
+    if (this->btnSyncScroll)  this->btnSyncScroll->setVisible(true);
+    if (this->btnSplitLayout) this->btnSplitLayout->setVisible(true);
+}
+
 void Neuro_programm::attachOverviewScrollBar(CodeEditor *editor)
 {
     if (!editor) return;
@@ -20075,6 +23108,7 @@ void Neuro_programm::attachOverviewScrollBar(CodeEditor *editor)
 
 void Neuro_programm::updateOverviewMarkers(CodeEditor *editor)
 {
+    if (m_shuttingDown) return;
     if (!editor || !editor->document()) return;
 
     auto *overviewBar = qobject_cast<OverviewScrollBar*>(editor->verticalScrollBar());
@@ -20126,6 +23160,12 @@ void Neuro_programm::updateOverviewMarkers(CodeEditor *editor)
     }
 
     overviewBar->setTotalLines(editor->document()->blockCount());
+    // Дифф-маркеры панелей сплита (add/remove/change) — риски поверх фона,
+    // но ниже ошибок/поиска по приоритету (0..2 у diff, 3..4 у ошибок).
+    const QVector<ScrollMarker> diffMarks = m_diffMarkers.value(editor);
+    for (const ScrollMarker &m : diffMarks) {
+        markers.append(m);
+    }
     overviewBar->setMarkers(markers);
 }
 

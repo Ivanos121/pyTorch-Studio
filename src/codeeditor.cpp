@@ -602,11 +602,13 @@ int CodeEditor::lineNumberAreaWidth()
     }
     digits = qBound(kReservedDigits, actualDigits, 6);
 
-    // Ширина для цифр
+    // Ширина для цифр: 10 px слева + цифры. Справа запас до края зоны фолдинга
+    // задаётся отдельно в lineNumberAreaPaintEvent() (см. kNumRightGap).
     int space = 10 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits;
 
-    // ОБЯЗАТЕЛЬНО: добавляем ширину зоны кнопок сворачивания кодов (фолдинга)
-    int foldAreaWidth = 20; // или ваша переменная foldingAreaWidth()
+    // ОБЯЗАТЕЛЬНО: добавляем ширину зоны кнопок сворачивания кодов (фолдинга).
+    // Квадрат стоит по центру зоны: по 5 px слева (до цифр) и справа (до линии).
+    int foldAreaWidth = kFoldZoneWidth;
 
     return space + foldAreaWidth;
 }
@@ -620,7 +622,7 @@ void CodeEditor::updateLineNumberAreaWidth(int /* newBlockCount */) {
     m_gutterUpdatePending = true;
     QTimer::singleShot(0, this, [this]() {
         m_gutterUpdatePending = false;
-        setViewportMargins(lineNumberAreaWidth() + 25, 0, 0, 0);
+        setViewportMargins(lineNumberAreaWidth() + kTextLeftGutter, 0, 0, 0);
     });
 }
 
@@ -711,11 +713,11 @@ void CodeEditor::resizeEvent(QResizeEvent *e)
 
     updateOverlayPosition();
     int lineNumWidth = lineNumberAreaWidth();
-    // Ширина серой зоны фолдинга расширена до полного остатка левого отступа
-    // (setViewportMargins резервирует lineNumberAreaWidth() + 25), чтобы правый
-    // край m_foldingArea совпал с реальной границей «панель номеров ↔ код».
-    const int gutterLeftOffset = lineNumberAreaWidth() + 25;
-    int foldWidth = qMax(foldingAreaWidth(), gutterLeftOffset - lineNumWidth);
+    // Зона фолдинга имеет ФИКСИРОВАННУЮ ширину (kFoldZoneWidth). Растягивать её
+    // до полного левого резерва нельзя: зазор kTextLeftGutter «раздувал» зону,
+    // и квадрат отъезжал от номеров строк, оставляя пустую полосу справа.
+    const int gutterLeftOffset = lineNumberAreaWidth() + kTextLeftGutter;
+    const int foldWidth = kFoldZoneWidth;
     const int mWidth = MINIMAP_WIDTH; // Ширина миникарты
 
     // 2. Позиционируем левые панели
@@ -883,9 +885,14 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent *event)
                     painter.setPen(mutedColor);
             }
 
-            // 3. УВЕЛИЧЕННЫЙ ОТСТУП ДЛЯ ЦИФР
+            // 3. ОТСТУП ДЛЯ ЦИФР
+            // Слева от чисел — 24 px (запас «с прицелом на тысячи» не меняем).
+            // Справа ровно 1 px до края резерва номеров: вместе с центрированием
+            // квадрата в зоне фолдинга это даёт симметричные 5 px до квадрата и 5 px
+            // от квадрата до линии-разделителя (зона 22 px = 5 + 12 + 5).
+            constexpr int kNumRightGap = 0;
             int textStartX = 24;
-                int textWidth = lineNumberArea->width() - textStartX - 8;
+                int textWidth = lineNumberArea->width() - textStartX - kNumRightGap;
 
                 painter.drawText(textStartX, top, textWidth, fontMetrics().height(),
                                  Qt::AlignRight | Qt::AlignVCenter, number);
@@ -1567,6 +1574,12 @@ void CodeEditor::updateFoldingData()
         }
         block = block.next();
     }
+
+    // Данные построены — сразу перерисовываем зоны. Без этого программный
+    // пересчёт (после загрузки файла с заблокированными сигналами) не давал
+    // видимого эффекта до следующего события прокрутки/ресайза.
+    if (lineNumberArea) lineNumberArea->update();
+    if (m_foldingArea) m_foldingArea->update();
 }
 
 // 2. ОТРИСОВКА МАРКЕРОВ [+] / [-]
@@ -1574,6 +1587,13 @@ void CodeEditor::foldingAreaPaintEvent(QPaintEvent *event)
 {
     QPainter painter(m_foldingArea);
     painter.fillRect(event->rect(), QColor(240, 240, 240));
+
+    // Квадрат маркера — по центру зоны фолдинга. Рамка drawRect с пером 1 px
+    // занимает kFoldIconSize+1 реальных пикселей, поэтому центрируем с учётом
+    // этого: просвет до цифр слева и до линии-разделителя справа одинаков.
+    constexpr int kFoldIconSize = 12;
+    const int paintedW = kFoldIconSize + 1; // +1 px толщины пера
+    const int foldIconX = qMax(0, (m_foldingArea->width() - paintedW) / 2);
 
     QTextBlock block = firstVisibleBlock();
     int blockTop = (int) blockBoundingGeometry(block).translated(contentOffset()).top();
@@ -1587,7 +1607,7 @@ void CodeEditor::foldingAreaPaintEvent(QPaintEvent *event)
             if (foldData && foldData->isFoldStart)
             {
                 painter.setPen(QColor(35, 38, 41));
-                QRect iconRect(2, blockTop + 4, 12, 12);
+                QRect iconRect(foldIconX, blockTop + 4, kFoldIconSize, kFoldIconSize);
 
                 painter.drawRect(iconRect);
                 if (foldData->isFolded) {
@@ -1690,6 +1710,12 @@ void CodeEditor::paintIndentGuides(QPainter *painter, const QRect &clip)
     const QPointF origin = contentOffset();
     const qreal baseLeftX = blockBoundingGeometry(firstBlock).translated(origin).left();
 
+    // Провода отступов стоят не по самому левому пикселю текста, а по середине
+    // невидимой «ячейки отступа»: провод уровня lvl — это направляющая столбца
+    // из 4 пробелов. Иначе провод нулевого уровня (у `def`/`class`) прижимается
+    // к первой букве и оптически сливается с линией-разделителем жёлоба.
+    const qreal guideIndentOffset = spaceWidth * 4.0 * 0.5;
+
     // Переиспользуемый буфер: без аллокации на каждый кадр
     QVector<int> wireTop;   // wireTop[lvl] = Y открытия провода уровня lvl (-1 = закрыт)
 
@@ -1703,7 +1729,7 @@ void CodeEditor::paintIndentGuides(QPainter *painter, const QRect &clip)
         const int openY = wireTop[lvl];
         if (openY < 0) return;
         if (bottomY > openY) {
-            const int x = static_cast<int>(baseLeftX + lvl * indentStep) + 1;
+            const int x = static_cast<int>(baseLeftX + guideIndentOffset + lvl * indentStep);
             painter->drawLine(x, openY, x, bottomY);
         }
         // После закрытия провод больше не может «болтаться» ниже — стоп на последней строке блока.
@@ -1758,7 +1784,7 @@ void CodeEditor::paintIndentGuides(QPainter *painter, const QRect &clip)
         // 3. Продлеваем открытые провода до низа текущей строки
         for (int lvl = 0; lvl < wireTop.size(); ++lvl) {
             if (wireTop.at(lvl) < 0) continue;
-            const int x = static_cast<int>(baseLeftX + lvl * indentStep) + 1;
+            const int x = static_cast<int>(baseLeftX + guideIndentOffset + lvl * indentStep);
             // lineX должен стоять слева от самого текста строки, чтобы не залезать в символы
             if (x >= static_cast<int>(baseLeftX + indent * spaceWidth)) continue;
             painter->drawLine(x, top, x, bottom);
@@ -3533,9 +3559,13 @@ void CodeEditor::showLspCompletionsInGui(const QJsonArray &completionsArray)
     // СТРАНИЦА 12: УМНОЕ ПОЗИЦИОНИРОВАНИЕ И РАСЧЕТ ВЫСОТЫ ПОП-АПА
     // =========================================================================
     if (m_popupWindow) {
-        // Шаг 1: Вычисляем локальные координаты текстового курсора
+        // Шаг 1: Вычисляем локальные координаты текстового курсора.
+        // Левый резерв вьюпорта = lineNumberAreaWidth() + kTextLeftGutter,
+        // поэтому координату курсора переводим в систему координат редактора
+        // именно этим смещением (иначе поп-ап уедет левее курсора).
         QRect cursorRectInViewport = this->cursorRect();
-        int targetX = cursorRectInViewport.left() + this->lineNumberAreaWidth() + this->foldingAreaWidth() + 5;
+        int targetX = cursorRectInViewport.left() + this->lineNumberAreaWidth()
+                      + kTextLeftGutter + 5;
         int targetY = cursorRectInViewport.bottom() + 3;
 
         // Шаг 2: Расчет попиксельной высоты Fusion-строк
@@ -3906,6 +3936,12 @@ void CodeEditor::setDebuggerSelections(const QList<QTextEdit::ExtraSelection> &s
     this->updateExtraSelections();
 }
 
+void CodeEditor::setDiffSelections(const QList<QTextEdit::ExtraSelection> &selections)
+{
+    m_diffSelections = selections;
+    this->updateExtraSelections();
+}
+
 // Стандартные слоты теперь просто делегируют задачу главному диспетчеру
 void CodeEditor::highlightCurrentLine()
 {
@@ -4014,7 +4050,10 @@ void CodeEditor::calculateBracketMatches()
 
 void CodeEditor::updateExtraSelections()
 {
-    if (this->isReadOnly()) return;
+    // Дифф-слой должен отображаться и в read-only панели (например, правая
+    // панель только для чтения), поэтому ранний выход по isReadOnly() больше
+    // НЕ срабатывает: остальные слои (текущая строка и т.п.) зависят от неё
+    // косвенно, но их безопасно собирать и в read-only.
 
     QList<QTextEdit::ExtraSelection> combinedSelections;
 
@@ -4037,6 +4076,9 @@ void CodeEditor::updateExtraSelections()
 
     // 3. Парные скобки
     combinedSelections.append(m_bracketSelections);
+
+    // 3.1. Diff панелей сплита — ПОД LSP-ошибками, чтобы волны оставались видны.
+    combinedSelections.append(m_diffSelections);
 
     // 4. Ошибки LSP (добавляем маркеры напрямую)
     combinedSelections.append(m_lspDiagnosticSelections);

@@ -47,11 +47,16 @@
 #include <QNetworkReply>
 #include <QElapsedTimer>
 #include <QPointer>
+#include "textdiff.h"
+#include "overviewscrollbar.h"
 
 
 class JupyterClient;
 class JupyterManager;
 class AI_panel;
+class QMouseEvent;
+class QPushButton;
+class QSpacerItem;
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -66,6 +71,19 @@ class Neuro_programm : public QMainWindow
     friend class panel_other;
 
 public:
+    // Раскладка панелей редактора (состав сплит-режима).
+    //   Split1x1 — классический двухпанельный сплит (левая | правая);
+    //   Split1x2 — верхняя панель во всю ширину, снизу две панели 50/50;
+    //   Split2x1 — сверху две панели 50/50, нижняя во всю ширину;
+    //   Split2x2 — четыре равные панели (2×2).
+    enum class SplitLayout {
+        Split1x1,
+        Split1x2,
+        Split2x1,
+        Split2x2,
+    };
+    Q_ENUM(SplitLayout)
+
     explicit Neuro_programm(const QString &startupPath = "", QWidget *parent = nullptr);
     ~Neuro_programm() override;
     Ui::Neuro_programm *ui;
@@ -215,7 +233,17 @@ private:
     QString getSafeSaveFolderPath();
     void saveSettings();
     void updateCursorPositionIndicator();
+    // Есть ли в активной панели (левой или правой сплита) открытый текстовый
+    // документ. Служебные экраны (стартовый, ИИ-чат, «нет документа») — не документ.
+    bool hasOpenTextDocument() const;
+    // Единая точка видимости комбобокса «Навигация по функциям»:
+    // виден только при открытом документе; смена видимости триггерит
+    // пересчёт раскладки шапки.
+    void syncFunctionNavigatorVisibility();
     void updateBottomPanelGeometry();
+    // Единая точка открытия нижней панели (терминал/ошибки/обучение).
+    // Для TrainingMode игнорирует height и (в будущем) разворачивает панель на всю область.
+    void openBottomPanel(panel_other::DisplayMode mode, int height = panel_other::kTerminalDefaultHeight);
     void initializeEnvironmentOnStartup();
     void showVenvEmergencyDialog(const QString &reason);
     void load_progect(const QString &projectPath);
@@ -239,6 +267,10 @@ private:
     void highlightSelectionOccurrences(CodeEditor *editor);
     QMap<CodeEditor*, QList<int>> m_searchMarkerLines;
     QMap<CodeEditor*, QList<int>> m_selectionMarkerLines;
+    // Diff-маркеры (add/remove/change) панелей сплита: редактор -> риски.
+    // Хранятся отдельно, чтобы updateOverviewMarkers() мог их досмешивать,
+    // не теряя при пересборке маркеров ошибок/поиска.
+    QMap<CodeEditor*, QVector<ScrollMarker>> m_diffMarkers;
     void setupCompactSearchPanel();
     QPointer<CodeEditor> m_activeEditor;
     void relocateSearchPanelToActiveEditor(bool focusInput = false);
@@ -308,6 +340,12 @@ private:
     QLabel *lblDataCounter;
     QLabel *lblSessionIndicator;
     QToolButton *btnSplitScreen;
+    QToolButton *btnSyncScroll = nullptr;      // Синхронное пролистывание панелей сплита
+    QToolButton *btnSplitLayout = nullptr;     // Выпадающая раскладка сплита (1:1 / 1:2 / 2:1 / 2:2)
+    QAction *actSplit1x1 = nullptr;
+    QAction *actSplit1x2 = nullptr;
+    QAction *actSplit2x1 = nullptr;
+    QAction *actSplit2x2 = nullptr;
     QToolButton *btnMinimapToggle = nullptr;   // Фиксация миникарты в однопанельном режиме
     QToolButton *btnAiMemoryToggle = nullptr;  // Меню управления моделями Ollama в памяти
     QString m_activeAiModel;                   // "" = ни одна модель не загружена
@@ -371,6 +409,10 @@ private:
     QPushButton *btnTogglePip;
     QPushButton *btnAIChat;
     QPushButton *btnStartDebug;
+    // Контейнер-«полоса» трёх кнопок статусбара, выровненный по панели «Проекты и файлы».
+    QWidget     *m_statusButtonsBar = nullptr;
+    // Координаты курсора активного редактора — правый край статусбара.
+    QLabel      *m_statusCursorLabel = nullptr;
     QProcess *trainingProcess;
     QChart      *lossChart;
     QLineSeries *lossSeries;
@@ -392,6 +434,23 @@ private:
     QPushButton *btnMinimize = nullptr;
     QPushButton *btnMaximize = nullptr;
     QPushButton *btnExit = nullptr;
+    // Кнопка разворота/восстановления и иконка приложения в кастомной шапке:
+    // нужны, чтобы синхронизировать глиф с состоянием окна и не перехватывать
+    // двойной клик по иконке.
+    QWidget *m_titleBarIcon = nullptr;
+    // TitleBarButton* (neuro_programm.cpp) — кнопка «Развернуть/Восстановить».
+    // Храним непрозрачным указателем в явной «типизированной» обёртке, чтобы
+    // connect работал по QAbstractButton, а глиф менялся через setGlyph().
+    QWidget *m_btnTitleMaximize = nullptr;
+    QAbstractButton *m_btn_titleMaximize() const;
+
+    // Максимизация с учётом полноэкранного режима и переключение глифа
+    // кнопки «Развернуть»/«Восстановить».
+    void setWindowMaximizedState(bool maximized);
+    void syncTitleBarMaximizeGlyph();
+    // Общая обработка мыши в клиентской шапке (перетаскивание, двойной клик,
+    // СКМ, ПКМ). obj — виджет из шапки, пришедший из eventFilter.
+    static bool handleTitleBarMouse(QMainWindow *window, QObject *obj, QMouseEvent *event);
     QToolButton* m_statusErrorBtn = nullptr;
     QPoint m_dragPosition;
     QWidget *topHeaderPanel = nullptr;
@@ -408,9 +467,62 @@ private:
     bool m_isDragging = false;
     class QSpacerItem *leftPaddingSpacer = nullptr;
     void updateWidget3Padding();
+    // Выравнивает контейнер кнопок статусбара вплотную справа от панели
+    // «Проекты и файлы» (левый край полосы = правая граница дока).
+    void updateStatusBarButtonsGeometry();
     void alignWidget3RowHeights();
+    // Симметричные отступы у кнопок-карточек «Проекты и файлы»: правый край
+    // карточки не должен упираться в рамку дока.
+    void layoutProjectActionButtons();
+    // Восстанавливает эталонную высоту верхнего бара (шапка/меню/панель комбо +
+    // контейнер QToolBar). Нужен после любой смены QSS/темы.
+    void relayoutTopBar();
     void updateWorkspaceSeparator();
     void adjustComboPopupWidth(QComboBox *combo);
+
+    // --- Строка верхней панели: «Undo / Redo / файл / ✕ / функции» ---
+    // Контейнер тройки (btnUndo + btnRedo + fileComboBox + btnCloseFile +
+    // comboDevice) с зазором 1px между элементами.
+    QWidget *m_fileControlsGroup = nullptr;
+    // Undo/Redo — первые две кнопки тройки, стоят слева от поля имени файла.
+    QToolButton *m_btnUndo = nullptr;
+    QToolButton *m_btnRedo = nullptr;
+    // То же для правой панели сплит-режима: те же две кнопки, тот же вид.
+    QToolButton *m_rightBtnUndo = nullptr;
+    QToolButton *m_rightBtnRedo = nullptr;
+    // Создаёт кнопку-пиктограмму строки (Undo/Redo): 28×28, без рамки,
+    // Breeze-подсветка при наведении. Одна реализация на все панели.
+    QToolButton *makeRowIconButton(const QString &objectName, const QByteArray &svg,
+                                   const QString &toolTip, QWidget *parent = nullptr);
+    // Кнопка отмены/повтора: одно действие на все панели, документ выбирается
+    // по текущему редактору (состояние синхронизируется в updateUndoRedoButtons).
+    QToolButton *makeUndoButton(const QString &objectName, bool redo,
+                                QWidget *parent = nullptr);
+    // Включает/выключает Undo/Redo по доступности истории отмены редакторов.
+    void updateUndoRedoButtons();
+    // ✕ «закрыть файл» активна только когда открыт хотя бы один файл;
+    // при закрытии последнего файла снова блокируется (ТЗ).
+    void updateCloseFileButtonState();
+    // Позиционирует группу правой панели сплита: её левый край = правый край
+    // левой панели редактора (стык панелей). Ширины комбо — адаптивные (90…220).
+    void layoutRightToolbarGroup(QHBoxLayout *rowLayout);
+    // x правого края левой панели (левая часть сплиттера) в координатах widget_3.
+    int leftPaneRightEdgeX() const;
+    // Спацер между комбо №1 («Проекты») и тройкой: держит левый край тройки
+    // ровно на стыке дока «Проекты и файлы» и полосы номеров строк.
+    QSpacerItem *m_fileControlsGapSpacer = nullptr;
+    // Левое ребро тройки в координатах widget_3 (кэш последнего измерения).
+    int m_fileControlsAnchorX = -1;
+    // Создаёт контейнер тройки и переносит в него fileComboBox/btnCloseFile/comboDevice.
+    void ensureFileControlsGroup();
+    // Целевой x (в координатах widget_3) для левого края тройки:
+    // правый край дока «Проекты и файлы» минус 2px.
+    int fileControlsAnchorX() const;
+    // Левый отступ комбо №1 «Проекты» (координаты widget_3): одинаковый при
+    // старте, открытом проекте и открытом файле.
+    int projectComboMarginX() const;
+    // Раскладывает тройку: зазор до якоря, ширины комбо, защита от выхода за панель.
+    void layoutFileControls(QHBoxLayout *rowLayout, int margin);
     QString currentFilePath;
     QTimer *monitorTimer;
     QProcess *debuggedScriptProcess;
@@ -422,12 +534,13 @@ private:
     QAction *actStepOut;
     QPlainTextEdit *logEdit;
     QWidget     *m_rightToolbarGroup   = nullptr;
+    QList<QWidget*> m_rightGroupKids;   // порядок детей правой группы (слева направо)
     QComboBox   *m_rightFileComboBox   = nullptr;
     QToolButton *m_btnRightCloseFile   = nullptr;
     QComboBox   *m_rightFuncComboBox   = nullptr;
-    QLabel      *m_lblRightCursorPos   = nullptr;
     QToolButton *m_btnCloseRightPane   = nullptr;
     QToolButton *m_btnCloseLeftPane    = nullptr;
+    QList<QWidget*> m_leftGroupKids;    // порядок детей левой группы (как у правой)
 
     // Вспомогательный метод переключения миникарт
     void updateMinimapsVisibility(bool splitActive);
@@ -437,6 +550,68 @@ private:
     // --- Активная панель сплит-режима (левая / правая) ---
     // Путь, которым сейчас владеет правый редактор сплита
     QString m_rightEditorPath;
+
+    // --- Раскладка и синхронная прокрутка панелей сплита ---
+    // Текущая раскладка (1:1 / 1:2 / 2:1 / 2:2). Хранится между выходами из
+    // сплита: при повторном включении восстанавливается тот же вид.
+    SplitLayout m_splitLayout = SplitLayout::Split1x1;
+    // Дочерние сплиттеры, создаваемые для раскладок 1:2 / 2:1 / 2:2.
+    // Для 1:1 список пуст (используется только mainHorizontalSplitter).
+    QSplitter *m_splitOuter  = nullptr;  // деление по вертикали (верх / низ)
+    QSplitter *m_splitTopRow = nullptr;  // деление верхней строки по горизонтали
+    QSplitter *m_splitBotRow = nullptr;  // деление нижней строки по горизонтали
+    // Все дополнительные редакторы раскладки (кроме rightEditor — он считается
+    // «первым» правым и сохраняет прежнее поведение привязки/заголовка).
+    QList<QPointer<CodeEditor>> m_extraEditors;
+    // Синхронная прокрутка панелей сплита (включена по умолчанию).
+    bool m_syncScrollEnabled = true;
+    // Защита от рекурсии: пока идёт программная синхронизация scrollbar'ов,
+    // повторные сигналы от второго редактора игнорируются.
+    bool m_syncScrollBusy = false;
+    // Переносит позицию прокрутки sourceEditor в targetEditor (доля высоты).
+    static void mirrorScrollPosition(CodeEditor *sourceEditor, CodeEditor *targetEditor);
+    // Подключает/переподключает сигналы горизонтальной и вертикальной прокрутки
+    // всех панелей сплита к единой синхронизации.
+    void installScrollSyncConnections();
+    // Перечитывает состояние синхронного пролистывания (кнопка + флаг).
+    void updateScrollSyncState();
+    // Реакция на прокрутку одной панели: переливает позицию во все остальные.
+    void syncScrollFrom(CodeEditor *source);
+
+    // --- Diff-подсветка панелей сплита (синхронное сравнение содержимого) ---
+    // Пересчитывает построчный/посимвольный diff между левой и правой панелями,
+    // накладывает подсветку (зелёный=добавлено, красный=удалено, жёлтый=изменено)
+    // и маркеры на OverviewScrollBar обеих панелей. Активно только в 1:1 и при
+    // включённой кнопке btnSyncScroll.
+    void recomputeSplitDiff();
+    // Сбрасывает подсветку diff и diff-маркеры с обеих панелей.
+    void clearSplitDiffHighlight();
+    // Строит ExtraSelection-список подсветки diff для одной панели.
+    QList<QTextEdit::ExtraSelection> buildDiffSelections(CodeEditor *editor,
+                                                         const QList<TextDiff::LinePair> &lines,
+                                                         bool leftSide) const;
+    // Планирует пересчёт diff с дебаунсом (не чаще раза в kDiffDebounceMs).
+    void scheduleSplitDiffRecompute();
+    // Последний результат diff (для выравнивания прокрутки по строкам).
+    QList<TextDiff::LinePair> m_lastLineDiff;
+    bool m_splitDiffValid = false;
+    QTimer *m_diffDebounceTimer = nullptr;
+    // Раскладывает виджеты панелей по выбранной раскладке (см. m_splitLayout).
+    void applySplitLayout(SplitLayout layout);
+    // Удаляет дочерние сплиттеры/доп. редакторы и возвращает виджеты на место.
+    void clearSplitLayoutWidgets();
+    void onSplitLayoutActionTriggered(SplitLayout layout);
+    // Позиция кнопок управления сплитом в однопанельной строке (после ✕ КПТ).
+    void syncSplitControlVisibility(bool splitActive);
+    // Защита от реентерабельности обработчика toggled сплита.
+    bool m_splitToggleBusy = false;
+    // true после начала закрытия окна/деструктора: отложенные слоты (QTimer::
+    // singleShot(..., this, ...)) приходят уже после delete ui, поэтому все
+    // UI-обработчики обязаны начинать с проверки isUiAlive().
+    bool m_shuttingDown = false;
+    // ui валиден и окно ещё живо. Использовать вместо прямого обращения к ui
+    // в слотах, которые могут быть доставлены после закрытия окна.
+    bool isUiAlive() const { return !m_shuttingDown && ui != nullptr; }
     bool isRightPaneActive() const;
     // Редактор активной панели (правая половина сплита либо текущая страница стека)
     CodeEditor *getActivePaneEditor() const;
@@ -444,8 +619,30 @@ private:
     QString getActivePaneFilePath() const;
     // Единая точка синхронизации: заголовок окна + выделение в «Открытые документы»
     void syncActivePaneTitle();
+    // Визуальный индикатор активной панели сплита: акцентная полоска у активного
+    // редактора + лёгкое приглушение заголовка неактивной панели.
+    void updateActivePaneIndicator();
+    QWidget *m_accentLeft  = nullptr;   // полоска у левой панели
+    QWidget *m_accentRight = nullptr;   // полоска у правой панели
     // Привязывает правый редактор к указанному пути (подписка на модификацию, *, заголовок)
     void bindRightEditorToPath(const QString &absoluteFilePath);
+    // Закрывает файл только в правой панели сплита (очищает правый редактор),
+    // не трогая левую панель и документ в стеке.
+    void closeRightPaneFile();
+
+    // --- Закрытие файла по шапке-источнику кнопки ✕ ---
+    // Цель закрытия определяется НЕ фокусом/подсветкой списка, а шапкой,
+    // в которой нажата ✕: левая шапка -> левая панель, правая -> правая панель.
+    //
+    // Шапка «неактивной» (приглушённой) панели считается неактивной: её ✕
+    // погашена и залита серым (см. updateActivePaneIndicator). Дублирующая
+    // проверка здесь нужна на случай программных кликов мимо disabled.
+    bool isPaneHeaderDimmed(QWidget *header) const;
+    // Единый диспетчер: закрывает файл панели, которой принадлежит шапка.
+    void closePaneFileFor(QWidget *headerWidget);
+    // Путь документа левой панели (текущая страница стека) либо пустая строка,
+    // если слева открыта служебная страница/плейсхолдер.
+    QString leftPaneDocumentPath() const;
 
     // --- Навигатор по классам/функциям (comboDevice и m_rightFuncComboBox) ---
 public:

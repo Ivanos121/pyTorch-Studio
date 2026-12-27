@@ -5,6 +5,7 @@
 #include <QProcess>
 #include <QSplitter>
 #include <QWidget>
+#include <QFont>
 
 #include <KPluginMetaData>
 #include <KPluginFactory>
@@ -40,6 +41,14 @@ public:
     };
     void activateMode(DisplayMode mode, QSplitter *mainVerticalSplitter);
 
+    // Текущий режим панели (нужен главному окну для корректного пересчёта высоты).
+    DisplayMode currentMode() const { return m_currentMode; }
+
+    // Рекомендуемые границы высоты панели в обычном (терминальном) режиме.
+    static constexpr int kTerminalDefaultHeight = 250;
+    static constexpr int kTerminalMinHeight     = 150;
+    static constexpr int kTerminalMaxHeight     = 320;
+
     Ui::panel_other *ui;
 
 public slots:
@@ -64,4 +73,10 @@ private:
     int m_splitterMode = 0;
     StackTableHandler *m_stackHandler = nullptr;
     int m_lastValidHeight = 600;
+    DisplayMode m_currentMode = TerminalMode;
+
+    // Локальный шрифт левого терминала (не трогает системные профили Konsole).
+    QFont m_termFont;
+    // Применяет m_termFont к Konsole::TerminalDisplay(ам) внутри парта.
+    void applyTerminalFont();
 };
