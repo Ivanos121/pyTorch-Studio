@@ -113,6 +113,9 @@ public:
     int lineNumberAreaWidth();
     QString textUnderCursor() const;
     QStringList temporaryOpenFilesBackup;
+    // Номер последнего отправленного запроса подсказки (ответ приходит
+    // асинхронно: по нему отсеиваются устаревшие ответы на уже ушедший курсор).
+    int hoverSeq() const { return m_hoverSeq; }
     void updateFoldingData();
     void registerCompletionWidgets(QWidget* popup, QListWidget* list);
     int getHorizontalOffset() const { return static_cast<int>(contentOffset().x()); }
@@ -129,6 +132,10 @@ public:
     // Подобран так, чтобы провод отступа не сливался с линией-разделителем жёлоба.
     static constexpr int kTextLeftGutter = 34;
 
+    // Выдержка перед запросом автодополнения: список всплывает не на каждый
+    // символ, а после короткой паузы в наборе.
+    static constexpr int kCompletionDelayMs = 180;
+
     // Ширина миникарты и её управление видимостью.
     // В однопанельном режиме миникарта стоит слева от вертикального скроллбара,
     // в сплит-режиме она полностью прячется и не занимает места.
@@ -139,6 +146,26 @@ public:
 
     // Единый цвет вертикальных проводов отступов (indent guides)
     static void setIndentGuideColor(const QColor &color);
+
+    // Окно подсказки (LSP hover), привязанное к этому редактору.
+    // Хранится QPointer'ом: если окно закрылось/удалено, указатель сам
+    // обнуляется — иначе обращение к нему в event() (Leave/MouseMove) падает.
+    // Маркеры диагностик LSP (подчёркивания) — для ИИ-чата (настройка
+    // «передавать диагностики / читать лог»). Возвращаем копию: вызывающий
+    // читает их из другого потока событий, ничего не меняя.
+    const QList<QTextEdit::ExtraSelection> &lspDiagnostics() const {
+        return m_lspDiagnosticSelections;
+    }
+
+    // Текст диагностик из last-известного кэша (пришёл из LSP main-поток).
+    // Хранится отдельно от маркеров: после закрытия файла редактор удаляется,
+    // а кэш остаётся — и ИИ-чат всё ещё может описать постоянные ошибки.
+    static QStringList lastLspDiagnostics;        // «строка: сообщение»
+    static QString     lastLspDiagnosticsFilePath;
+
+    void setHoverWindow(QWidget *hoverWindow) { m_hoverWindow = hoverWindow; }
+    QWidget *hoverWindow() const { return m_hoverWindow.data(); }
+    void closeHoverWindow();
     QTextBlock getFirstVisibleBlock() const { return firstVisibleBlock(); }
     int getFirstVisibleBlockTop() const {
         return static_cast<int>(blockBoundingGeometry(firstVisibleBlock()).top());
@@ -157,7 +184,10 @@ public:
     void setChangesAsSaved();
     void handleGutterClick(const QPoint &pos);
     QList<int> getActiveBreakpoints() const;
-    void feedLspData(const QByteArray &data);
+    // Единая точка запроса автодополнения: собирает textDocument/completion
+    // по переданной позиции. Используется и отложенным триггером набора, и
+    // немедленным запросом после ввода точки.
+    void requestLspCompletion(int line, int character);
     void updateOverlayPosition();
 
     struct LspErrorData {
@@ -205,6 +235,10 @@ public slots:
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
+    // Плашка диагностики позиционируется и после первого показа: панели
+    // сплита создаются скрытыми, и до showEvent у них width()==0 — плашка
+    // оставалась с нулевой/зажатой геометрией и не была видна.
+    void showEvent(QShowEvent *event) override;
     void keyPressEvent(QKeyEvent *e) override;
     void keyReleaseEvent(QKeyEvent *e) override;
     void foldingAreaPaintEvent(QPaintEvent *event);
@@ -221,7 +255,6 @@ private slots:
     void updateLineNumberAreaWidth(int newBlockCount);
     void highlightCurrentLine();
     void updateLineNumberArea(const QRect &rect, int dy);
-    void onLspReadyRead();
     void sendLspDidChange();
     //void applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &selections);
     void matchBrackets();
@@ -243,6 +276,39 @@ private:
     qint64 m_lastKeyPressTime = 0;
     bool isLspFreeze = false;
     QPointer<QWidget> m_popupWindow;
+    // Окно LSP-подсказки этого редактора (auto-null при удалении окна).
+    QPointer<QWidget> m_hoverWindow;
+
+    // =========================================================================
+    // КАРТОЧКА-ПОДСКАЗКА ПРИ НАВЕДЕНИИ
+    // =========================================================================
+    // Триггер — движение мыши, а не QEvent::ToolTip (Qt выдавал его по своему
+    // таймеру в произвольной точке под курсором). Логика:
+    //   m_hoverTimer (450 мс) срабатывает, только если мышь остановилась над
+    //   ОДНИМ И ТЕМ ЖЕ элементом; элемент (слово/оператор) запоминается.
+    QTimer *m_hoverTimer = nullptr;       // выдержка перед запросом подсказки
+    QTimer *m_hoverCloseTimer = nullptr;  // отсрочка закрытия при уходе с элемента
+    int m_hoverSeq = 0;                   // номер текущего запроса (отсев старых ответов)
+    int m_hoverLine = -1;                 // строка элемента, над которым стоим
+    int m_hoverChar = -1;                 // символ (начало элемента)
+    QString m_hoverPath;                  // файл, к которому относится запрос
+    QString m_hoverWord;                  // сам элемент (для дедупликации)
+    bool m_hoverErrored = false;          // над курсором диагностика, а не слово
+    QTextCursor m_hoverAnchor;            // курсор-якорь на элементе
+    QString m_hoverSignature;             // локальная сигнатура (для дополнения из pylsp)
+    QString m_hoverDocstring;             // локальный докстринг
+
+    void scheduleHoverForPosition(const QPoint &viewportPos);
+    void triggerHoverQuery();
+    void cancelHover();                   // остановить таймер и закрыть карточку
+    // Публичный API для других модулей (ответ LSP приходит асинхронно).
+    void requestLocalHover();
+    // Показ карточки (внутренний HTML) с позиционированием у слова-якоря.
+    void showHoverCard(const QString &innerHtml);
+    // «Fetch documentation»: запрос к scripts/fetch_docs.py (jedi + AST).
+    void fetchHoverDocumentation();
+    // Сборка HTML карточки в стиле PyCharm из ответа скрипта.
+    static QString buildHoverHtml(const QJsonObject &doc);
     QListWidget *m_listWidget = nullptr;
     int m_startPosition = 0;
     FoldingArea *m_foldingArea = nullptr;
@@ -275,7 +341,6 @@ private:
     // Вспомогательный метод расчета скобок
     void calculateBracketMatches();
     void sendLspDidOpen();
-    QByteArray m_lspBuffer;
     QWidget *lineNumberArea;
     QWidget *m_foldingAreas;
     MinimapArea *minimapArea;

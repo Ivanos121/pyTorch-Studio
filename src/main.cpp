@@ -372,6 +372,9 @@ int main(int argc, char *argv[])
 
     if (!logFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
         std::cerr << "КРИТИЧЕСКАЯ ОШИБКА: Не удалось открыть файл для записи логов!" << std::endl;
+    } else {
+        // ИИ-чат читает хвост лога, когда включена настройка readLog.
+        Neuro_programm::s_currentLogFilePath = logFileName;
     }
 
     updateSplashMessage("Перехват стандартного вывода консоли Linux...  \n ");

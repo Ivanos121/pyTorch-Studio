@@ -219,8 +219,17 @@
        <property name="bottomMargin">
         <number>0</number>
        </property>
+       <property name="spacing">
+        <number>4</number>
+       </property>
        <item>
         <widget class="QLabel" name="label">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
+           <horstretch>0</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
          <property name="text">
           <string>Режим отладки</string>
          </property>
@@ -228,6 +237,12 @@
        </item>
        <item>
         <widget class="QPushButton" name="btnResume">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+           <horstretch>1</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
          <property name="minimumSize">
           <size>
            <width>32</width>
@@ -236,7 +251,7 @@
          </property>
          <property name="maximumSize">
           <size>
-           <width>32</width>
+           <width>16777215</width>
            <height>32</height>
           </size>
          </property>
@@ -247,6 +262,12 @@
        </item>
        <item>
         <widget class="QPushButton" name="btnStepOver">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+           <horstretch>1</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
          <property name="minimumSize">
           <size>
            <width>32</width>
@@ -255,7 +276,7 @@
          </property>
          <property name="maximumSize">
           <size>
-           <width>32</width>
+           <width>16777215</width>
            <height>32</height>
           </size>
          </property>
@@ -266,6 +287,12 @@
        </item>
        <item>
         <widget class="QPushButton" name="btnStepInto">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+           <horstretch>1</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
          <property name="minimumSize">
           <size>
            <width>32</width>
@@ -274,17 +301,23 @@
          </property>
          <property name="maximumSize">
           <size>
-           <width>32</width>
+           <width>16777215</width>
            <height>32</height>
           </size>
          </property>
          <property name="text">
-          <string>Step Into </string>
+          <string>Step Into</string>
          </property>
         </widget>
        </item>
        <item>
         <widget class="QPushButton" name="btnStepOut">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+           <horstretch>1</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
          <property name="minimumSize">
           <size>
            <width>32</width>
@@ -293,7 +326,7 @@
          </property>
          <property name="maximumSize">
           <size>
-           <width>32</width>
+           <width>16777215</width>
            <height>32</height>
           </size>
          </property>
@@ -304,6 +337,12 @@
        </item>
        <item>
         <widget class="QPushButton" name="btnStopDebug">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+           <horstretch>1</horstretch>
+           <verstretch>0</verstretch>
+          </sizepolicy>
+         </property>
          <property name="minimumSize">
           <size>
            <width>32</width>
@@ -312,7 +351,7 @@
          </property>
          <property name="maximumSize">
           <size>
-           <width>32</width>
+           <width>16777215</width>
            <height>32</height>
           </size>
          </property>

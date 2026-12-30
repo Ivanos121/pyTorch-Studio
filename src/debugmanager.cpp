@@ -1,21 +1,26 @@
 #include "debugmanager.h"
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QDebug>
 #include <QMap>
 #include <QTimer>
+#include <QTcpServer>
+#include <QHostAddress>
+#include <QProcessEnvironment>
+#include <QRegularExpression>
+#include <QThread>
+#include <csignal>
 
 DebugManager::DebugManager(QObject *parent)
     : QObject(parent)
     , m_process(new QProcess(this))
     , m_tcpSocket(new QTcpSocket(this))
-    , m_debugPort(5678)
-    , m_commandSequence(1)
-    , m_isConnected(false)
-    , m_currentThreadId(1)
+    , m_retryTimer(new QTimer(this))
+    , m_timeoutTimer(new QTimer(this))
 {
     connect(m_process, &QProcess::readyReadStandardError, this, &DebugManager::handleReadyReadStandardError);
     connect(m_process, &QProcess::readyReadStandardOutput, this, &DebugManager::handleReadyReadStandardOutput);
@@ -26,34 +31,246 @@ DebugManager::DebugManager(QObject *parent)
     connect(m_tcpSocket, &QAbstractSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
         // Ошибки подключения при попытках коннекта игнорируем до успешной стыковки
     });
+
+    // Таймеры создаются ОДИН раз и живут весь срок службы менеджера.
+    // Раньше они создавались new на каждый запуск и утекали, а их deleteLater()
+    // из чужой сессии приводил к "Timers cannot be stopped from another thread".
+    m_retryTimer->setInterval(350);
+    connect(m_retryTimer, &QTimer::timeout, this, [this]() {
+        if (m_isConnected) {
+            m_retryTimer->stop();
+            return;
+        }
+        if (m_process && m_process->state() == QProcess::Running
+                && m_tcpSocket->state() == QAbstractSocket::UnconnectedState) {
+            m_tcpSocket->connectToHost(QHostAddress::LocalHost, static_cast<quint16>(m_debugPort));
+        }
+    });
+
+    m_timeoutTimer->setSingleShot(true);
+    m_timeoutTimer->setInterval(15000);
+    connect(m_timeoutTimer, &QTimer::timeout, this, [this]() {
+        stopHandshakeTimers();
+        if (m_process && m_process->state() == QProcess::Running && !m_isConnected) {
+            qWarning() << "!!! [ТАЙМАУТ ОТЛАДКИ] Отладчик debugpy не ответил за отведенное время.";
+            QString errorDetails = m_accumulatedErrors.trimmed();
+            m_accumulatedErrors.clear();
+            if (errorDetails.isEmpty()) {
+                errorDetails = "Превышено время ожидания ответа от ядра debugpy.\n"
+                               "Возможно, скрипт долго импортирует библиотеки или содержит синтаксические ошибки.";
+            }
+            emit debugSessionError(QStringLiteral("Таймаут инициализации отладки"), errorDetails);
+            stopDebugSession();
+        }
+    });
 }
 
 DebugManager::~DebugManager()
 {
-    this->disconnect();
-    stopDebugSession();
+    // В деструкторе уже безопасно чистить синхронно: сигналы никому не нужны.
+    stopHandshakeTimers();
+    releaseResources();
+}
+
+// Находит PID процесса, который слушает указанный TCP-порт (Linux, /proc).
+// Возвращает -1, если никто не слушает или определить не удалось.
+static qint64 findPidListeningOnPort(quint16 port)
+{
+#if defined(Q_OS_LINUX)
+    // /proc/net/tcp: local_address = "0100007F:162E" (hex IP:port), st == 0A (LISTEN)
+    // /proc/net/tcp отдаёт порт в hex lowercase — сравниваем без регистра.
+    const QString needleStr = QStringLiteral(":%1")
+            .arg(QString::number(port, 16).rightJustified(4, QLatin1Char('0')))
+            .toUpper();
+    QFile tcpFile(QStringLiteral("/proc/net/tcp"));
+    if (!tcpFile.open(QIODevice::ReadOnly)) return -1;
+
+    // ВАЖНО: procfs не дружит с построчным чтением через QFile (readLine
+    // возвращает пусто — файл отдаётся одним блоком). Читаем целиком.
+    const QByteArray rawTable = tcpFile.readAll();
+    tcpFile.close();
+
+    QString inode;
+    const QList<QByteArray> lines = rawTable.split('\n');
+    for (const QByteArray &rawLine : lines) {
+        const QString line = QString::fromUtf8(rawLine).trimmed();
+        if (line.isEmpty() || !line.contains(needleStr, Qt::CaseInsensitive)) continue;
+        const QStringList cols = line.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+        if (cols.size() < 10) continue;
+        if (!cols.at(1).toUpper().endsWith(needleStr)) continue;
+        if (cols.at(3) != QLatin1String("0A")) continue;   // 0A = LISTEN
+        inode = cols.at(9);
+        if (!inode.isEmpty() && inode != QLatin1String("0")) break;
+    }
+    if (inode.isEmpty() || inode == QLatin1String("0")) return -1;
+
+    const QByteArray socketLink = "socket:[" + inode.toLatin1() + "]";
+    const QDir proc(QStringLiteral("/proc"));
+    const QStringList entries = proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &pidDir : entries) {
+        bool ok = false;
+        pidDir.toLongLong(&ok);
+        if (!ok) continue;
+        const QDir fdDir(proc.absoluteFilePath(pidDir + QStringLiteral("/fd")));
+        const QStringList fds = fdDir.entryList(QDir::Files | QDir::System | QDir::NoDotAndDotDot);
+        for (const QString &fd : fds) {
+            // symLinkTarget для абсолютного пути возвращает
+            // "/proc/<pid>/fd/socket:[123]" — берём только хвост после слэша.
+            const QString target = QFile::symLinkTarget(fdDir.absoluteFilePath(fd));
+            const int slash = target.lastIndexOf(QLatin1Char('/'));
+            const QByteArray tail = (slash >= 0 ? target.mid(slash + 1) : target).toLatin1();
+            if (tail == socketLink) {
+                return pidDir.toLongLong();
+            }
+        }
+    }
+#endif
+    return -1;
+}
+
+// Проверяет, свободен ли порт, и возвращает первый свободный из range
+// [preferred, preferred + maxTries). Возвращает -1, если все заняты.
+static int findFreeDebugPort(int preferred, int maxTries = 20)
+{
+    for (int p = preferred; p < preferred + maxTries; ++p) {
+        QTcpServer probe;
+        if (probe.listen(QHostAddress::LocalHost, static_cast<quint16>(p))) {
+            probe.close();
+            return p;
+        }
+    }
+    return -1;
+}
+
+// Если предпочтительный порт занят ОСИРОТЕВШИМ debugpy (его мастер-процесс уже
+// мёртв), добиваем его и забираем порт обратно. Чужой процесс не трогаем —
+// для него просто возьмём следующий свободный порт.
+static bool tryReclaimOrphanedDebugpyPort(int port)
+{
+#if defined(Q_OS_LINUX)
+    const qint64 pid = findPidListeningOnPort(static_cast<quint16>(port));
+    if (pid <= 0) return false;
+
+    QFile cmdFile(QStringLiteral("/proc/%1/cmdline").arg(pid));
+    if (!cmdFile.open(QIODevice::ReadOnly)) return false;
+    const QString cmd = QString::fromUtf8(cmdFile.readAll()).replace(QLatin1Char('\0'), QLatin1Char(' '));
+    cmdFile.close();
+    if (!cmd.contains(QLatin1String("debugpy"))) {
+        return false;   // не наш процесс — не трогаем
+    }
+
+    // Критерий сиротства: adapter debugpy запускается с `--for-server <pid>`
+    // (PID процесса-мастера). Если мастер мёртв, adapter висит на порту и
+    // переподвешивается к systemd — проверка ppid здесь бесполезна.
+    QRegularExpression re(QStringLiteral("--for-server\\s+(\\d+)"));
+    const QRegularExpressionMatch m = re.match(cmd);
+    if (m.hasMatch()) {
+        const qint64 masterPid = m.captured(1).toLongLong();
+        if (masterPid > 1 && QFile::exists(QStringLiteral("/proc/%1").arg(masterPid))) {
+            return false;   // мастер жив — активная чужая сессия, не влезаем
+        }
+    }
+
+    qWarning() << ">>> [DEBUG_MGR] Найден осиротевший debugpy (pid" << pid
+               << ") на порту" << port << ", добиваю.";
+    if (::kill(static_cast<pid_t>(pid), SIGKILL) != 0) {
+        return false;
+    }
+    // Ждём освобождения порта неблокирующе-коротко.
+    for (int i = 0; i < 20; ++i) {
+        QTcpServer probe;
+        if (probe.listen(QHostAddress::LocalHost, static_cast<quint16>(port))) {
+            probe.close();
+            return true;
+        }
+        QThread::msleep(50);
+    }
+    return false;
+#else
+    Q_UNUSED(port);
+    return false;
+#endif
 }
 
 bool DebugManager::startDebugSession(const QString &projectFolderPath, const QString &scriptPath,
-                                     const QString &venvPath, int port)
+                                     const QString &venvPath, int port, const QString &prevScriptPath)
 {
+    // Прошлая сессия ещё не дочищена — не стартуем, иначе два QProcess/два
+    // таймера будут конфликтовать за один порт и события.
+    if (m_cleanupScheduled) {
+        qInfo() << ">>> [DEBUG_MGR] Прошлая сессия ещё закрывается, повторный запуск отклонён.";
+        emit statusMessageReady(QStringLiteral("Дождитесь закрытия прошлой сессии отладки..."), 2000);
+        return false;
+    }
     if (m_process->state() != QProcess::NotRunning) {
+        qWarning() << ">>> [DEBUG_MGR] Прошлый процесс отладки ещё жив, останавливаю его.";
+        stopDebugSession();
         return false;
     }
 
-    m_debugPort = port;
-    m_currentScript = scriptPath;
-    m_isConnected = false;
+    // Сбрасываем точки останова прошлого файла: иначе debugpy получит
+    // брейкпоинты из предыдущей сессии и остановится не там.
+    if (!prevScriptPath.isEmpty() && prevScriptPath != scriptPath) {
+        m_activeBreakpoints.remove(prevScriptPath);
+    }
     m_accumulatedErrors.clear();
     m_networkBuffer.clear();
+    m_commandSequence = 1;
+    m_isConnected = false;
 
-    // 1. Вычисляем путь к интерпретатору Python внутри venv
-    QDir venvDir(venvPath);
+    // Порт отладки: если занят (осиротевший debugpy или чужой процесс) —
+    // берём следующий свободный. Иначе при старте получаем
+    // "RuntimeError: Can't listen for client connections: [Errno 98] Адрес уже используется".
+    // Сначала пробуем вернуть свой порт, добив именно зависший debugpy.
+    if (!tryReclaimOrphanedDebugpyPort(port)) {
+        if (findFreeDebugPort(port, 1) != port) {
+            qInfo() << ">>> [DEBUG_MGR] Порт" << port << "занят, пробую соседние.";
+        }
+    }
+    int chosenPort = findFreeDebugPort(port);
+    if (chosenPort < 0) {
+        emit debugSessionError(
+            QStringLiteral("Порт отладки занят"),
+            QStringLiteral("Не удалось найти свободный порт для debugpy в диапазоне %1..%2. "
+                           "Закройте зависшие процессы отладки и повторите.")
+                .arg(port).arg(port + 19));
+        return false;
+    }
+    if (chosenPort != port) {
+        qInfo() << ">>> [DEBUG_MGR] Порт" << port << "занят, использую" << chosenPort;
+    }
+
+    m_debugPort = chosenPort;
+    m_currentScript = scriptPath;
+
+    // 1. Вычисляем путь к интерпретатору Python.
+    // venvPath может быть как каталогом venv, так и готовым путём к файлу
+    // интерпретатора (IDE отдаёт его из .conf). Без этой проверки получалось
+    // ".../venv/bin/python/bin/python", и debugpy не стартовал.
+    QString pythonExe;
+    {
+        const QFileInfo venvInfo(venvPath);
+        if (venvInfo.isFile()) {
+            pythonExe = venvInfo.absoluteFilePath();
+        } else {
+            QDir venvDir(venvPath);
 #if defined(Q_OS_WIN)
-    QString pythonExe = venvDir.absoluteFilePath("Scripts/python.exe");
+            pythonExe = venvDir.absoluteFilePath("Scripts/python.exe");
 #else
-    QString pythonExe = venvDir.absoluteFilePath("bin/python");
+            pythonExe = venvDir.absoluteFilePath("bin/python");
 #endif
+        }
+    }
+
+    // Нет интерпретатора — сразу говорим об этом, вместо 15-секундного
+    // таймаута «debugpy не ответил».
+    if (!QFileInfo::exists(pythonExe)) {
+        emit debugSessionError(
+            "Интерпретатор не найден",
+            QString("Файл Python для отладки не существует:\n%1\n\n"
+                    "Проверьте окружение проекта в настройках.").arg(pythonExe));
+        return false;
+    }
 
     // 2. Настраиваем окружение и активируем папку datasets
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -98,57 +315,11 @@ bool DebugManager::startDebugSession(const QString &projectFolderPath, const QSt
 
     emit statusMessageReady(QString("Сервер ожидания запущен на порту %1. Инициирую мост...").arg(m_debugPort), 4000);
 
-    // 4. Безопасное циклическое подключение к порту вместо слепой задержки
-    QTimer *retryTimer = new QTimer(this);
-    QTimer *timeoutTimer = new QTimer(this);
-
-    connect(retryTimer, &QTimer::timeout, this, [this, retryTimer]() {
-        if (m_isConnected) {
-            retryTimer->stop();
-            retryTimer->deleteLater();
-            return;
-        }
-        if (m_process && m_process->state() == QProcess::Running) {
-            if (m_tcpSocket->state() == QAbstractSocket::UnconnectedState) {
-                m_tcpSocket->connectToHost("127.0.0.1", m_debugPort);
-            }
-        }
-    });
-
-    // 5. Сторожевой таймер только на этап первого рукопожатия (15 сек для PyTorch)
-    timeoutTimer->setSingleShot(true);
-    connect(timeoutTimer, &QTimer::timeout, this, [this, retryTimer, timeoutTimer]() {
-        retryTimer->stop();
-        retryTimer->deleteLater();
-        timeoutTimer->deleteLater();
-
-        if (m_process && m_process->state() == QProcess::Running && !m_isConnected) {
-            qWarning() << "!!! [ТАЙМАУТ ОТЛАДКИ] Отладчик debugpy не ответил за отведенное время.";
-            QString errorDetails = m_accumulatedErrors.trimmed();
-            m_accumulatedErrors.clear();
-            if (errorDetails.isEmpty()) {
-                errorDetails = "Превышено время ожидания ответа от ядра debugpy.\n"
-                               "Возможно, скрипт долго импортирует библиотеки или содержит синтаксические ошибки.";
-            }
-            emit debugSessionError("Таймаут инициализации отладки", errorDetails);
-            stopDebugSession();
-        }
-    });
-
-    // При успешном коннекте глушим таймеры
-    connect(m_tcpSocket, &QTcpSocket::connected, this, [retryTimer, timeoutTimer]() {
-        if (retryTimer) {
-            retryTimer->stop();
-            retryTimer->deleteLater();
-        }
-        if (timeoutTimer) {
-            timeoutTimer->stop();
-            timeoutTimer->deleteLater();
-        }
-    });
-
-    retryTimer->start(350);
-    timeoutTimer->start(15000);
+    // 4-5. Ретрай подключения + сторожевой таймер первого рукопожатия.
+    // Таймеры — члены класса, просто перезапускаем их.
+    stopHandshakeTimers();
+    m_retryTimer->start();
+    m_timeoutTimer->start();
 
     return true;
 }
@@ -156,6 +327,7 @@ bool DebugManager::startDebugSession(const QString &projectFolderPath, const QSt
 void DebugManager::handleSocketConnected()
 {
     m_isConnected = true;
+    stopHandshakeTimers();
     emit statusMessageReady("Мост отладки DAP успешно состыкован с ядром PyTorch!", 5000);
 
     // Этап 1: Приветствуем ядро debugpy
@@ -449,27 +621,68 @@ void DebugManager::requestPause()
 
 void DebugManager::stopDebugSession()
 {
-    bool wasRunning = m_isConnected || (m_process && m_process->state() != QProcess::NotRunning);
+    const bool wasRunning = m_isConnected
+            || (m_process && m_process->state() != QProcess::NotRunning);
+
+    // Наш собственный kill не должен выглядеть в UI как «скрипт упал».
+    m_stoppingByUser = true;
+
+    // Зачистку делаем на следующем тике цикла событий, а не синхронно здесь:
+    // stopDebugSession может прийти изнутри handleProcessFinished (сигнал
+    // QProcess::finished), где kill()/waitForFinished() у этого же процесса
+    // рекурсивно ломают его внутренние таймеры → SIGSEGV.
+    scheduleCleanup();
+
+    qInfo() << ">>> [DEBUG_MGR] Запрошен останов сессии отладки, порт" << m_debugPort;
+
+    if (wasRunning && !this->signalsBlocked()) {
+        emit sessionFinished();
+    }
+}
+
+// Отложенная зачистка: одна на сессию, выполняется после возврата управления
+// в цикл событий.
+void DebugManager::scheduleCleanup()
+{
+    if (m_cleanupScheduled) return;
+    m_cleanupScheduled = true;
+
+    QTimer::singleShot(0, this, [this]() {
+        m_cleanupScheduled = false;
+        stopHandshakeTimers();
+        releaseResources();
+        qInfo() << ">>> [DEBUG_MGR] Сессия отладки полностью уничтожена, порт"
+                << m_debugPort << "свободен.";
+    });
+}
+
+void DebugManager::stopHandshakeTimers()
+{
+    if (m_retryTimer) m_retryTimer->stop();
+    if (m_timeoutTimer) m_timeoutTimer->stop();
+}
+
+// Освобождает сокет и процесс отладки, не эмитя сигналов.
+// Вызывать только из цикла событий (scheduleCleanup) или из деструктора —
+// НЕ изнутри сигналов QProcess.
+void DebugManager::releaseResources()
+{
     m_isConnected = false;
+    m_networkBuffer.clear();
 
     if (m_tcpSocket) {
-        m_tcpSocket->disconnect(this);
-        if (m_tcpSocket->state() != QAbstractSocket::UnconnectedState) {
-            m_tcpSocket->disconnectFromHost();
-        }
+        m_tcpSocket->abort();
     }
 
     if (m_process && m_process->state() != QProcess::NotRunning) {
-        m_process->disconnect(this);
         m_process->kill();
-        m_process->waitForFinished(1000);
+        m_process->waitForFinished(2000);
     }
-
-    qInfo() << ">>> [DEBUG_MGR] Сессия отладки полностью уничтожена, порт" << m_debugPort << "свободен.";
-
-    // Отправляем сигнал только если сигналы не заблокированы и сессия реально была активна:
-    if (wasRunning && !this->signalsBlocked()) {
-        emit sessionFinished();
+    m_stoppingByUser = false;
+    if (m_process) {
+        // Дренаж остатков вывода (файловые дескрипторы уже закрыты — readAll безопасен).
+        m_process->readAllStandardError();
+        m_process->readAllStandardOutput();
     }
 }
 
@@ -495,36 +708,65 @@ void DebugManager::handleReadyReadStandardOutput()
 
 void DebugManager::handleProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
-    Q_UNUSED(exitStatus);
+    // ВАЖНО: этот слот вызывается ИЗ СИГНАЛА QProcess. Здесь нельзя делать
+    // m_process->kill()/waitForFinished()/disconnect() — рекурсия рушит
+    // внутренние таймеры QProcess ("Timers cannot be stopped from another thread")
+    // и валит процесс SIGSEGV. Только читаем и планируем зачистку.
+    stopHandshakeTimers();
 
+    QByteArray earlyErr;
+    QByteArray remainingOut;
     if (m_process) {
-        QByteArray earlyErr = m_process->readAllStandardError();
-        if (!earlyErr.isEmpty()) {
-            m_accumulatedErrors.append(QString::fromUtf8(earlyErr));
-        }
+        earlyErr = m_process->readAllStandardError();
+        remainingOut = m_process->readAllStandardOutput();
+    }
+    if (!earlyErr.isEmpty()) {
+        m_accumulatedErrors.append(QString::fromUtf8(earlyErr));
     }
 
-    QString finalTraceback = m_accumulatedErrors.trimmed();
+    const QString finalTraceback = m_accumulatedErrors.trimmed();
+    // Ручной стоп (или наш kill перед рестартом) — это не ошибка скрипта.
+    const bool userStopped = m_stoppingByUser;
+    const bool crashed = !userStopped
+            && (exitStatus != QProcess::NormalExit
+                || exitCode != 0
+                || finalTraceback.contains(QStringLiteral("Traceback"))
+                || finalTraceback.contains(QStringLiteral("Error:")));
+
     m_isConnected = false;
+    m_accumulatedErrors.clear();
+    m_stoppingByUser = false;
 
-    if (!finalTraceback.isEmpty() && (finalTraceback.contains("Traceback") ||
-                                      finalTraceback.contains("Error:") || exitCode != 0)) {
-        m_accumulatedErrors.clear();
-        emit debugSessionError("Сбой выполнения Python-скрипта", finalTraceback);
-        emit statusMessageReady(QString("Отладка прервана из-за ошибки! Код: %1").arg(exitCode), 5000);
-        emit sessionFinished();
-        return;
-    }
-
-    if (m_process) {
-        QByteArray remainingOut = m_process->readAllStandardOutput();
+    if (crashed) {
+        const QString details = finalTraceback.isEmpty()
+                ? QStringLiteral("Процесс отладки завершился аварийно (код %1).").arg(exitCode)
+                : finalTraceback;
+        emit debugSessionError(QStringLiteral("Сбой выполнения Python-скрипта"), details);
+        emit statusMessageReady(QStringLiteral("Отладка прервана из-за ошибки! Код: %1").arg(exitCode), 5000);
+    } else if (userStopped) {
+        qInfo() << ">>> [DEBUG_MGR] Сессия остановлена пользователем.";
+        emit statusMessageReady(QStringLiteral("Отладка остановлена."), 3000);
+    } else {
         if (!remainingOut.isEmpty()) {
-            qInfo() << "[Debugpy Final Output]:" << remainingOut.trimmed();
+            qInfo() << "[Debugpy Final Output]:" << QString::fromUtf8(remainingOut).trimmed();
+        }
+        // Раньше этот случай молча закрывал панель: пользователь видел, что
+        // «дебаг сам закрылся без сообщений». Теперь причина видна в статусе.
+        emit statusMessageReady(
+            QStringLiteral("Скрипт завершён (код 0). Если вы ждали остановку — "
+                           "проверьте, что в файле выставлена точка останова (F9 / клик по полосе номеров)."),
+            8000);
+        if (!m_isConnected) {
+            qInfo() << ">>> [DEBUG_MGR] Скрипт отработал без точек останова, сессия закрывается.";
         }
     }
 
-    emit statusMessageReady(QString("Сессия отладки закрыта. Код завершения: %1").arg(exitCode), 4000);
-    emit sessionFinished();
+    scheduleCleanup();
+    // При ручной остановке sessionFinished уже отправлен из stopDebugSession() —
+    // второй раз не шлём, иначе UI дважды чистит панель.
+    if (!userStopped) {
+        emit sessionFinished();
+    }
 }
 
 void DebugManager::setBreakpointsInFile(const QString &sourceFile, const QList<int> &lineNumbers)
@@ -593,4 +835,9 @@ void DebugManager::updateBreakpoints(const QString &filePath, const QList<int> &
     if (m_isConnected) {
         setBreakpointsInFile(filePath, lines);
     }
+}
+
+void DebugManager::clearBreakpoints()
+{
+    m_activeBreakpoints.clear();
 }

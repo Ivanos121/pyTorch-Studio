@@ -1,7 +1,6 @@
 #ifndef NEURO_PROGRAMM_H
 #define NEURO_PROGRAMM_H
-#include "settings.h"
-//#include "aiprojectmodel.h"
+#include "settings.h"//#include "aiprojectmodel.h"
 #include "about_program.h"
 #include "projectrootproxymodel.h"
 #include "start_progect.h"
@@ -43,6 +42,8 @@
 #include <QPointer>
 #include <QTextBrowser>
 #include <QWebEngineView>
+#include <QSet>
+#include <QHash>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QElapsedTimer>
@@ -54,8 +55,11 @@
 class JupyterClient;
 class JupyterManager;
 class AI_panel;
+class AiChatSplitPanel;
+class AiChatController;
 class QMouseEvent;
 class QPushButton;
+class QFileSystemWatcher;
 class QSpacerItem;
 
 QT_BEGIN_NAMESPACE
@@ -72,15 +76,22 @@ class Neuro_programm : public QMainWindow
 
 public:
     // Раскладка панелей редактора (состав сплит-режима).
-    //   Split1x1 — классический двухпанельный сплит (левая | правая);
-    //   Split1x2 — верхняя панель во всю ширину, снизу две панели 50/50;
-    //   Split2x1 — сверху две панели 50/50, нижняя во всю ширину;
-    //   Split2x2 — четыре равные панели (2×2).
+    // Все раскладки делят ВСЮ рабочую область редактора (левая половина +
+    // правая панель, растянутая на всю ширину):
+    //   Split1x1           — две панели равной ширины, разделены ВЕРТИКАЛЬНО
+    //                        (две колонки слева|справа) — классический вид;
+    //   Split1x1Horizontal — две панели равной ширины, разделены ГОРИЗОНТАЛЬНО
+    //                        (две строки верх/низ);
+    //   Split1x2           — верхняя панель во всю ширину рабочей области,
+    //                        снизу две панели 50/50;
+    //   Split2x1           — сверху две панели 50/50, нижняя во всю ширину;
+    //   Split2x2           — четыре равные панели (2×2).
     enum class SplitLayout {
         Split1x1,
         Split1x2,
         Split2x1,
         Split2x2,
+        Split1x1Horizontal,
     };
     Q_ENUM(SplitLayout)
 
@@ -103,6 +114,11 @@ public:
     QString calculateFileMd5(const QString &filePath);
     void syncVenvToRequirements();
     QString getCurrentProjectPath() const { return this->currentOpenProjectPath; }
+    // Открыть файл в редакторе и отдать его LSP на диагностику.
+    // Публичная точка входа для тестов/сценариев; сама IDE зовёт внутренние.
+    void openFileForDiagnostics(const QString &path);
+    // Путь к файлу лога приложения (Logs/application_log_*.txt текущей сессии).
+    static QString currentLogFilePath() { return s_currentLogFilePath; }
     void updateStatusLogText(const QString &text, const QString &colorHtml = QStringLiteral("#eff0f1")) {
         // Проверяем живой указатель на метку, сохраненную на страницах 2 и 24 вашего лога
         if (this->statusLogLabel) {
@@ -114,8 +130,18 @@ public:
     QElapsedTimer m_aiGenerationTimer;
     static Neuro_programm* self;
     QString getCurrentOpenFilePath() const;
+    // Интерпретатор, в котором живут pylsp/jedi проекта. Нужен редактору для
+    // запуска scripts/fetch_docs.py («fetch documentation», карточка-подсказка).
+    QString pythonInterpreterPath() const;
     void showFloatingDocumentation(const QString &htmlContent);
     void sendLspRequest(const QString &method, const QJsonObject &params, int id = 0);
+    // Редактор, которому открыт документ с указанным LSP-URI. Ответы hover и
+    // completion не содержат ссылки на редактор — только uri исходного запроса.
+    CodeEditor *editorForDocumentUri(const QString &uri) const;
+    // Пакет LSP адресуется документу по URI. Редакторы-панели сплита имеют
+    // служебный objectName (не путь), поэтому их пакеты нужно отбрасывать:
+    // иначе pylsp падает на неизвестном URI (KeyError: 'file:m_splitPaneEditor_N').
+    static bool isLspDocumentUriUsable(const QJsonObject &params);
     QStringList temporaryOpenFilesBackup;
     QProcess* getLspProcess() const { return lspProcess; }
     int globalLspDocVersion = 1;
@@ -143,6 +169,8 @@ public:
         QString targetFilePath;
     };
     static QList<LspErrorData> globalLspErrors;
+    // Путь к логу приложения; выставляется из main.cpp после открытия файла.
+    static QString s_currentLogFilePath;
     QProcess *lspProcess = nullptr;
     QProcess *tensorboardProcess = nullptr;
     panel_other *panelOther;
@@ -163,14 +191,10 @@ public slots:
     void updateJediStatusText(const QString &message, bool isError);
     void updateJediStatusTextFromLsp(int errorCount);
     void refreshProblemsTableView();
-    Q_INVOKABLE void aiCodeGenerationRequested(int insertPos,
-                const QString &prompt, const QString &fullCode, QWidget *promptWidget);
 
 signals:
     void signalSendChunkToConsole(const QString &text);
-    void completionDataReceived(const QStringList &completions);
     void firmwareFlashSuccess();
-    void aiCodeGenerationRequested(int cursorPosition, const QString &promptText, const QString &fullCodeContext);
     void requestToggleRecording(bool start, const QString &savePath);
 
 protected:
@@ -200,7 +224,6 @@ protected slots:
     void open_about_program();
     void close_program();
     void saveProjectAs();
-    void btnStartDebug_clicked();
     void onFindNext();
     void onFindPrev();
     void onSelectAll();
@@ -218,11 +241,13 @@ private:
     void updateRecentProjectActions();
     void addProjectToRecent(const QString &projectPath);
     void initLspServer();
-    QWidget *activeCompletionPopup = nullptr;
     void sendInitialWelcomeRequest();
     int codeBlockCounter = 0;
     int responseCounter = 0;
     QString m_lastActiveCodeFilePath;
+    // Скрипт прошлой сессии отладки: нужен, чтобы сбрасывать его точки
+    // останова при запуске нового файла (иначе они «протекают» в debugpy).
+    QString m_lastDebuggedScript;
     QMap<QString, QString> codeBlocksMap;
     void onChatAnchorClicked(const QUrl &link);
     QString parseMarkdownCodeBlocks(const QString &rawText);
@@ -282,6 +307,14 @@ private:
     };
     QMap<QString, CachedFileDiagnostics> m_diagnosticsCache;
     void applyDiagnosticsToEditor(CodeEditor *editor, const QString &filePath);
+    // Применяет закэшированную диагностику ко ВСЕМ редакторам-панелям сплита
+    // (rightEditor + доп. панели), у которых открыт filePath. Плашка ошибок
+    // (/предупреждений) живёт в каждом CodeEditor, поэтому один файл,
+    // открытый в нескольких панелях, должен получать одинаковую диагностику.
+    void refreshSplitPaneDiagnostics(const QString &filePath);
+    // Переприменяет диагностику по пути документа каждому живому редактору
+    // сплита (например, после перестройки раскладки или открытия файла в панели).
+    void refreshAllSplitPaneDiagnostics();
 
 private slots:
     void onFileDoubleClicked(const QModelIndex &index);
@@ -297,7 +330,6 @@ private slots:
     void onCurrentFileTextChanged();
     void onCloseProjectClicked();
     void readLspResponse();
-    void showCompletionMenuInGuiThread(const QStringList &completions);
     void triggerEditAction();
     void onInstallSinglePackageTriggered();
     void install_from_requirements();
@@ -323,6 +355,9 @@ private slots:
     void open_STM();
     void open_STM_work();
     void openAiPromptBox();
+    // Ctrl+J: результат генерации от AiChatController → в каретку редактора.
+    void onAiCodeBlockReady(const QString &code);
+    void onAiCodeBlockFailed(const QString &msg);
     void onPromptSubmitted(const QString &promptText);
     void updateStatusBarErrors(int errors, int warnings);
     void onFileComboBoxIndexChanged(int index);
@@ -341,8 +376,9 @@ private:
     QLabel *lblSessionIndicator;
     QToolButton *btnSplitScreen;
     QToolButton *btnSyncScroll = nullptr;      // Синхронное пролистывание панелей сплита
-    QToolButton *btnSplitLayout = nullptr;     // Выпадающая раскладка сплита (1:1 / 1:2 / 2:1 / 2:2)
+    QToolButton *btnSplitLayout = nullptr;     // Выпадающая раскладка сплита (1:1 / 1:1H / 1:2 / 2:1 / 2:2)
     QAction *actSplit1x1 = nullptr;
+    QAction *actSplit1x1H = nullptr;           // 1:1 — две панели (горизонтально)
     QAction *actSplit1x2 = nullptr;
     QAction *actSplit2x1 = nullptr;
     QAction *actSplit2x2 = nullptr;
@@ -408,7 +444,6 @@ private:
     QPushButton *btnLogs;
     QPushButton *btnTogglePip;
     QPushButton *btnAIChat;
-    QPushButton *btnStartDebug;
     // Контейнер-«полоса» трёх кнопок статусбара, выровненный по панели «Проекты и файлы».
     QWidget     *m_statusButtonsBar = nullptr;
     // Координаты курсора активного редактора — правый край статусбара.
@@ -525,7 +560,6 @@ private:
     void layoutFileControls(QHBoxLayout *rowLayout, int margin);
     QString currentFilePath;
     QTimer *monitorTimer;
-    QProcess *debuggedScriptProcess;
     QAction *actTensor = nullptr;
     QAction *actPip = nullptr;
     QAction *actSearch = nullptr;
@@ -541,6 +575,9 @@ private:
     QToolButton *m_btnCloseRightPane   = nullptr;
     QToolButton *m_btnCloseLeftPane    = nullptr;
     QList<QWidget*> m_leftGroupKids;    // порядок детей левой группы (как у правой)
+    // Виджеты строки widget_3, скрытые в сплит-режиме (для восстановления при
+    // выходе). Заполняется в syncSplitControlVisibility(true).
+    QList<QWidget*> m_hiddenInSplit;
 
     // Вспомогательный метод переключения миникарт
     void updateMinimapsVisibility(bool splitActive);
@@ -552,18 +589,56 @@ private:
     QString m_rightEditorPath;
 
     // --- Раскладка и синхронная прокрутка панелей сплита ---
-    // Текущая раскладка (1:1 / 1:2 / 2:1 / 2:2). Хранится между выходами из
-    // сплита: при повторном включении восстанавливается тот же вид.
+    // Текущая раскладка (1:1 / 1:1H / 1:2 / 2:1 / 2:2). Хранится между выходами
+    // из сплита: при повторном включении восстанавливается тот же вид.
     SplitLayout m_splitLayout = SplitLayout::Split1x1;
-    // Дочерние сплиттеры, создаваемые для раскладок 1:2 / 2:1 / 2:2.
-    // Для 1:1 список пуст (используется только mainHorizontalSplitter).
-    QSplitter *m_splitOuter  = nullptr;  // деление по вертикали (верх / низ)
-    QSplitter *m_splitTopRow = nullptr;  // деление верхней строки по горизонтали
-    QSplitter *m_splitBotRow = nullptr;  // деление нижней строки по горизонтали
-    // Все дополнительные редакторы раскладки (кроме rightEditor — он считается
-    // «первым» правым и сохраняет прежнее поведение привязки/заголовка).
+
+    // Одна панель сплит-режима. Панель = вертикальный контейнер из ДВУХ частей:
+    //   1) header  — ПОЛНАЯ шапка панели шириной во всю панель
+    //                ([↶][↷][Файл ▼][Символы ▼](⇄)(⤢)[🔗] …… [×]),
+    //   2) editor  — сам редактор кода (занимает оставшуюся высоту).
+    // Шапка всегда полная и всегда своего состава — независимо от раскладки.
+    struct SplitPane {
+        QPointer<CodeEditor> editor;      // редактор панели (может быть rightEditor)
+        QWidget   *container = nullptr;   // хост панели внутри сплиттера (VBox)
+        QWidget   *header    = nullptr;   // полная шапка панели на всю её ширину
+        QList<QWidget*> kids;             // порядок детей шапки (слева направо)
+        QComboBox *fileCombo = nullptr;   // «Файл ▼»
+        QComboBox *funcCombo = nullptr;   // «Символы ▼»
+        QToolButton *btnUndo = nullptr;   // ↶
+        QToolButton *btnRedo = nullptr;   // ↷
+        QToolButton *btnMax  = nullptr;   // ⇄ Развернуть / Вернуть
+        QToolButton *btnSwap = nullptr;   // ⤢ Поменять панели местами
+        QToolButton *btnSync = nullptr;   // 🔗 Синхронная прокрутка
+        QToolButton *btnClose = nullptr;  // × Закрыть панель (прижат к правому краю)
+        QString path;                     // путь файла панели
+        // 🔗 этой панели: панель входит в общую группу синхронной прокрутки.
+        // Группа = все панели с syncEnabled == true; они листаются вместе,
+        // неотмеченные панели независимы. Сохраняется между раскладками
+        // (см. m_paneSyncMarks).
+        bool syncEnabled = false;
+    };
+
+    // Все панели сплита (2..4). Элемент [0] — бывший rightEditor: он сохраняет
+    // прежнее поведение привязки к файлу/LSP/diff.
+    QList<SplitPane*> m_splitPanes;
+    // Хост сетки панелей: живёт в widgetRightCharts, растянутом на всю рабочую
+    // область (левая половина стека на время сплита сжимается в ноль).
+    QWidget   *m_splitRoot = nullptr;
+    // Панель, развёрнутая кнопкой ⇄ на всю рабочую область (nullptr — сетка).
+    SplitPane *m_maximizedPane = nullptr;
+
+    // Редакторы всех дополнительных панелей (кроме rightEditor) — для совместимых
+    // мест (деструктор, отключение сигналов, обновление миникарт).
     QList<QPointer<CodeEditor>> m_extraEditors;
-    // Синхронная прокрутка панелей сплита (включена по умолчанию).
+
+    // Отметки 🔗 по индексу панели: переживают пересборку сетки (смена
+    // раскладки удаляет все SplitPane и создаёт новые).
+    QList<bool> m_paneSyncMarks;
+
+    // Синхронное пролистывание ОДНОПАНЕЛЬНОГО режима (кнопка btnSyncScroll в
+    // строке widget_3): diff-сравнение левой и правой панели 1:1. На панели
+    // сплит-режима НЕ влияет — там у каждой панели своя кнопка 🔗 (syncEnabled).
     bool m_syncScrollEnabled = true;
     // Защита от рекурсии: пока идёт программная синхронизация scrollbar'ов,
     // повторные сигналы от второго редактора игнорируются.
@@ -573,10 +648,22 @@ private:
     // Подключает/переподключает сигналы горизонтальной и вертикальной прокрутки
     // всех панелей сплита к единой синхронизации.
     void installScrollSyncConnections();
-    // Перечитывает состояние синхронного пролистывания (кнопка + флаг).
+    // Перечитывает состояние однопанельной кнопки синхронного пролистывания.
     void updateScrollSyncState();
-    // Реакция на прокрутку одной панели: переливает позицию во все остальные.
+    // Реакция на прокрутку одной панели: переливает позицию во все панели,
+    // у которых нажата своя 🔗 (общая группа отмеченных).
     void syncScrollFrom(CodeEditor *source);
+
+    // --- Выборочная синхронная прокрутка панелей сплита (🔗 на каждой панели) ---
+    // Панель по её редактору (обратный к paneForWidget; nullptr, если редактор
+    // не принадлежит ни одной панели сплита — например, левый стек).
+    SplitPane *paneForEditor(const CodeEditor *editor) const;
+    // Есть ли хоть одна панель в группе синхронной прокрутки.
+    bool anyPaneSyncEnabled() const;
+    // Снимает отметки 🔗 всех панелей в m_paneSyncMarks (перед пересборкой сетки).
+    void savePaneSyncMarks();
+    // Возвращает отметки 🔗 из m_paneSyncMarks на (новые) панели.
+    void restorePaneSyncMarks();
 
     // --- Diff-подсветка панелей сплита (синхронное сравнение содержимого) ---
     // Пересчитывает построчный/посимвольный diff между левой и правой панелями,
@@ -601,6 +688,89 @@ private:
     // Удаляет дочерние сплиттеры/доп. редакторы и возвращает виджеты на место.
     void clearSplitLayoutWidgets();
     void onSplitLayoutActionTriggered(SplitLayout layout);
+
+    // --- Форма 1:1 «редактор кода | чат» (кнопка «3. ИИ-Ассистент») ---
+    // Раскрывает правую половину сплиттера и кладёт в неё каркас чата. Левая
+    // половина — сам центральный стек IDE как есть (редактор с миникартой или
+    // приветствие): ничего не выдёргивается и не переезжает.
+    // Полностью независима от сплита: при включении сплита форма закрывается,
+    // и наоборот. К нижним панелям/консолям не привязана.
+    void setAiChatSplitActive(bool active);
+    // Пересчитывает равные доли 50/50 после реальной геометрии сплиттера.
+    void applyAiChatSplitGeometry();
+    // Прячет каркас чата и сворачивает правую половину в 0. Дочерние виджеты
+    // центрального стека и состояние нижних панелей НЕ трогает.
+    void clearAiChatSplit();
+
+    // --- Перезагрузка файлов, изменённых агентом ---
+    // Слежение за каталогами открытых файлов + сверка по завершении промпта.
+    void onAgentFilesWritten(const QStringList &paths);
+    // Единая точка синхронизации «Startup Project»: текущий проект/каталог
+    // открытого файла → контроллер И экран сессий. Раньше путь передавался
+    // точечно в разных местах, и экран сессий группировал список по
+    // устаревшему каталогу (сценарии «чат до/после открытия файла»).
+    void syncAiProjectRoot();
+    // Нормализованный корень проекта из currentOpenProjectPath:
+    // папка → как есть, файл → его каталог, несуществующий путь → ближайший каталог.
+    QString aiProjectRoot() const;
+    // Перезагрузить открытый буфер, если он не изменён пользователем.
+    // force=true — перезагрузить даже изменённый (после подтверждения).
+    bool reloadDocumentIfClean(const QString &absolutePath, bool force = false);
+    // Диалог «Файл изменён агентом» для буфера с несохранёнными правками.
+    void askReloadConflict(CodeEditor *editor, const QString &absolutePath,
+                           const QString &diskText);
+    // Загрузить текст с диска, сохранив курсор и прокрутку.
+    bool applyReloadFromDisk(CodeEditor *editor, const QString &absolutePath,
+                             const QString &diskText);
+    // Найти открытый редактор по абсолютному пути файла.
+    CodeEditor *editorForPath(const QString &absolutePath) const;
+    // Разово сверить с диском все открытые файлы (после ответа агента).
+    void resyncOpenDocumentsWithDisk();
+    QFileSystemWatcher *aiFileWatcher();   // ленивое создание
+
+    AiChatSplitPanel *m_aiChatSplit = nullptr;
+    // Контроллер ИИ-чата: живёт всё время работы IDE, поэтому выбор агента и
+    // сессия переживают закрытие режима «3. ИИ-Ассистент».
+    AiChatController *m_aiChatController = nullptr;
+    // Ленивое создание контроллера ИИ (нужен и панели чата, и Ctrl+J).
+    AiChatController *ensureAiChatController();
+    bool m_aiChatSplitActive = false;
+    // Слежение за изменениями файлов, которые пишет агент (inotify).
+    QFileSystemWatcher *m_aiFileWatcher = nullptr;
+    // Каталог → время последнего обработанного события (debounce).
+    QHash<QString, qint64> m_aiWatchDebounce;
+    // Файлы, для которых сейчас открыт диалог конфликта «Обновить/Оставить».
+    QSet<QString> m_reloadPromptOpen;
+
+    // --- Сборка панелей сплита (полная шапка + редактор на всю ширину панели) ---
+    // Создаёт одну панель: контейнер, ПОЛНУЮ шапку (все 8 элементов) и редактор.
+    // Редактор панели 0 — rightEditor (создан в обработчике включения сплита).
+    SplitPane *createSplitPane(int index, QWidget *host);
+    // Строит полную шапку панели: [↶][↷][Файл ▼][Символы ▼](⇄)(⤢)[🔗] … [×].
+    // Шапка создаётся дочерней контейнеру панели и добавляется в его VBox
+    // первым элементом — так она всегда над своим редактором в любой раскладке.
+    void buildPaneHeader(SplitPane *pane);
+    // Пересчитывает геометрию детей шапки панели: ширина шапки = ширина панели,
+    // комбо сжимаются ПРОПОРЦИОНАЛЬНО при сужении. × прижата к правому краю.
+    void layoutPaneHeader(SplitPane *pane);
+    // Границы полосы шапки внутри контейнера панели (для раскладки её детей).
+    void paneEdgeInRowX(const SplitPane *pane, int &outLeft, int &outRight) const;
+    // Пересчитывает шапки всех панелей сплита.
+    void layoutAllPaneHeaders();
+    // Панель по виджету (шапке или контейнеру).
+    SplitPane *paneForWidget(const QWidget *w) const;
+    // Панель, в которой сейчас фокус/активный редактор (nullptr — фокуса в сплите нет).
+    SplitPane *activePane() const;
+    // Загружает файл в конкретную панель сплита (файл-комбо панели).
+    void loadFileIntoPane(SplitPane *pane, const QString &path);
+    // Заполняет «Файл ▼» панели актуальным списком документов.
+    void populatePaneFileCombo(SplitPane *pane);
+    // ⇄: разворачивает панель на всю рабочую область / возвращает сетку.
+    void togglePaneMaximize(SplitPane *pane);
+    // ⤢: меняет местами содержимое двух соседних панелей раскладки.
+    void swapPaneWithNeighbor(SplitPane *pane);
+    // 🔗: применяет общее состояние синхронной прокрутки ко всем шапкам.
+    void syncScrollButtonsState();
     // Позиция кнопок управления сплитом в однопанельной строке (после ✕ КПТ).
     void syncSplitControlVisibility(bool splitActive);
     // Защита от реентерабельности обработчика toggled сплита.
@@ -691,10 +861,26 @@ private:
     void add_vars_debug();
     QStandardItemModel *m_varModel = nullptr;
     void setupDebugInterface();
+    // Применяет иконки/тексты/начертание ко всем кнопкам пульта отладки
+    // (btnResume/StepOver/StepInto/StepOut/StopDebug) в панели panelOther.
+    // Идемпотентна: вызывается после setupDebugInterface и при каждой активации
+    // режима отладки, чтобы кнопки не оставались «пустыми», если панель
+    // пересобиралась.
+    void applyDebugToolbarVisuals();
+    // Делит высоту правой панели отладки поровну между «Выражения (Watch)»
+    // и двумя виджетами под ним («Исходные тексты проекта» сверху списка,
+    // переменные — сверху). Даёт третьим элементам одинаковую высоту.
+    void synchronizeDebugSidePanels();
     QStandardItemModel *m_sourcesModel = nullptr;
     void createMenus();
     void showPreferences();
     void insertGeneratedCodeIntoEditor(const QString &generatedCode);
+
+    // Куда вставлять результат Ctrl+J: редактор и позиция каретки на момент
+    // отправки промпта. Запоминаем заранее: пока модель думает (или грузится
+    // несколько минут), фокус может уйти в другое окно.
+    QPointer<CodeEditor> m_aiInsertEditor;
+    int                  m_aiInsertPosition = -1;
 
     // Управление локальными моделями Ollama в памяти
     void requestAiModelOperation(const QString &modelName);
@@ -712,6 +898,8 @@ private:
     void executeCurrentMode(bool checked = false);
     void updateLaunchButtonVisual(const QString &mode);
     void runActiveScriptInTerminal();
+    // Python-интерпретатор для отладки (проверенный путь к файлу) или пусто.
+    QString resolveDebugPython() const;
     void startDebugSessionLogic(bool checked);
     void startTrainingSessionLogic(bool checked);
 };

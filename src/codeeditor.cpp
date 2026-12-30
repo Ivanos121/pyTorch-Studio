@@ -11,6 +11,15 @@
 
 #include <QJsonObject>
 #include <QCursor>
+#include <QScreen>
+#include <QGuiApplication>
+#include <QVBoxLayout>
+#include <QFrame>
+#include <QLabel>
+#include <QHash>
+#include <QUrl>
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QKeyEvent>
 #include <QTimer>
@@ -40,8 +49,25 @@
 #include <QStyleFactory>
 #include <qtconcurrentrun.h>
 #include <vector>
+#include <QUrl>
+
+// Реальный ли это путь к файлу (а не служебный objectName редактора-панели)?
+// Панели сплита имеют objectName вида "m_splitPaneEditor_N" — если адресовать
+// такой «путь» LSP, pylsp падает с KeyError и перестаёт обслуживать все файлы.
+static bool lspPathIsRealFile(const QString &path)
+{
+    if (path.isEmpty()) return false;
+    if (path.startsWith(QStringLiteral("file:")))
+        return lspPathIsRealFile(QUrl(path).toLocalFile());
+    if (!path.contains(QLatin1Char('/'))) return false;           // не путь вообще
+    if (path.contains(QStringLiteral("m_splitPaneEditor"))) return false;
+    if (path.endsWith(QLatin1Char('/'))) return false;             // каталог
+    return true;
+}
 
 QList<CodeEditor::LspErrorData> CodeEditor::currentLspErrors;
+QStringList CodeEditor::lastLspDiagnostics;
+QString     CodeEditor::lastLspDiagnosticsFilePath;
 QColor CodeEditor::s_indentGuideColor(0xb0, 0xb4, 0xbc);
 
 LineNumberArea::LineNumberArea(CodeEditor *editor)
@@ -224,8 +250,35 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
     // Наш таймер дебаунса (остается без изменений)
     lspDelayTimer = new QTimer(this);
     lspDelayTimer->setSingleShot(true);
-
     connect(lspDelayTimer, &QTimer::timeout, this, &CodeEditor::sendLspDidChange);
+
+    // --- КАРТОЧКА-ПОДСКАЗКА ПРИ НАВЕДЕНИИ -------------------------------------
+    // Триггер: мышь простояла 450 мс над одним и тем же элементом (словом или
+    // оператором). Только после этого отправляем запрос — так исчезает
+    // «мигание» при проезде мышью по коду.
+    m_hoverTimer = new QTimer(this);
+    m_hoverTimer->setSingleShot(true);
+    m_hoverTimer->setInterval(450);
+    connect(m_hoverTimer, &QTimer::timeout, this, &CodeEditor::triggerHoverQuery);
+
+    // Закрытие с небольшой отсрочкой: даём шанс перевести мышь на карточку,
+    // но если курсор так и ушёл с элемента — карточка гаснет сама.
+    m_hoverCloseTimer = new QTimer(this);
+    m_hoverCloseTimer->setSingleShot(true);
+    m_hoverCloseTimer->setInterval(120);
+    connect(m_hoverCloseTimer, &QTimer::timeout, this, [this]() {
+        if (!m_hoverWindow.isNull() && m_hoverWindow->isVisible()) {
+            // Мышь вернулась на карточку — не закрываем.
+            if (m_hoverWindow->frameGeometry().contains(QCursor::pos())) return;
+        }
+        cancelHover();
+    });
+
+    // viewport обязан включить трекинг мыши: иначе QMouseEvent::MouseMove до
+    // QPlainTextEdit не доходит без зажатой кнопки.
+    setMouseTracking(true);
+    if (viewport()) viewport()->setMouseTracking(true);
+    if (viewport()) viewport()->installEventFilter(this);
 
     // При любом изменении текста перезапускаем таймер заново
     connect(this, &CodeEditor::textChanged, this, [this]() {
@@ -262,9 +315,6 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
     });
     //connect(this, &CodeEditor::cursorPositionChanged, this, &CodeEditor::matchBrackets);
 
-
-    // Потокобезопасный асинхронный коннект чтения готовой диагностики от сервера
-    // connect(lspProcess, &QProcess::readyReadStandardOutput, this, &CodeEditor::onLspReadyRead); //
 
     // Обновление геометрии фолдинга и отступов
     connect(this, &CodeEditor::textChanged, this, &CodeEditor::updateFoldingData); //
@@ -489,21 +539,13 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
                     if (prompt.isEmpty()) return;
 
                     if (Neuro_programm::self) {
-                        int insertPosition = this->textCursor().position();
-                        QString fullCode = this->toPlainText();
-
-                        // Включаем потоковую индикацию в виджете
+                        // Единственный путь: сигнал промпта → Neuro_programm::onPromptSubmitted
+                        // → AiChatController (Ollama или внешний API) → вставка в каретку.
                         aiWidget->startGenerationStream();
-
-                        qInfo() << ">>> [AI COPILOT] Вызываю генерацию через мета-систему invokeMethod...";
-
-                        // Передаем указатель на сам виджет (Q_ARG(QWidget*, ...)) для управления токенами
-                        QMetaObject::invokeMethod(Neuro_programm::self, "aiCodeGenerationRequested",
+                        qInfo() << ">>> [AI COPILOT] Промпт отправлен в контроллер ИИ...";
+                        QMetaObject::invokeMethod(Neuro_programm::self, "onPromptSubmitted",
                                                   Qt::QueuedConnection,
-                                                  Q_ARG(int, insertPosition),
-                                                  Q_ARG(QString, prompt),
-                                                  Q_ARG(QString, fullCode),
-                                                  Q_ARG(QWidget*, aiWidget)
+                                                  Q_ARG(QString, prompt)
                                                   );
                     }
                 });
@@ -1027,6 +1069,8 @@ void CodeEditor::keyPressEvent(QKeyEvent *e)
             realActivePath = this->parentWidget()->objectName();
         }
         if (realActivePath.isEmpty()) realActivePath = this->currentFilePath;
+        // Панели сплита — служебные objectName, а не путь: не адресуем им LSP.
+        if (!lspPathIsRealFile(realActivePath)) realActivePath.clear();
         if (Neuro_programm::self && !realActivePath.isEmpty())
         {
             QTextCursor beforeCursor = this->textCursor();
@@ -1055,18 +1099,12 @@ void CodeEditor::keyPressEvent(QKeyEvent *e)
             changeParams["contentChanges"] = contentChangesArray;
             Neuro_programm::self->sendLspRequest("textDocument/didChange", changeParams);
 
-            QJsonObject compParams;
-            QJsonObject compDocObj;
-            compDocObj["uri"] = QUrl::fromLocalFile(cleanPath).toString();
-            compParams["textDocument"] = compDocObj;
+            // После точки список членов нужен сразу, без выдержки набора:
+            // переиспользуем тот же единый путь запроса, но с нулевой паузой.
+            QTimer *compDelayTimer = this->findChild<QTimer*>("lspCompletionDelayTimer");
+            if (compDelayTimer) compDelayTimer->start(0);
+            else this->requestLspCompletion(lineBeforeDot, charBeforeDot + 1);
 
-            QJsonObject positionObj;
-            positionObj["line"] = lineBeforeDot;
-            positionObj["character"] = charBeforeDot + 1;
-            compParams["position"] = positionObj;
-
-            Neuro_programm::self->sendLspRequest("textDocument/completion", compParams, 100);
-            qDebug() << ">>> [LSP] Введена точка. Запрос completion (id:100) отправлен!";
             e->accept();
             return;
         }
@@ -1335,42 +1373,54 @@ void CodeEditor::keyPressEvent(QKeyEvent *e)
     QPlainTextEdit::keyPressEvent(e);
 
     // ИНТЕЛЛЕКТУАЛЬНЫЙ ТРИГГЕР НАБОРА СЛОВ ДЛЯ АВТОПОДСТАНОВКИ НА ЛЕТУ
+    // Символ уже вставлен выше. Запрос уходит с выдержкой, чтобы паузами
+    // между буквами не заваливать pylsp запросами на каждый символ.
     if (!textToInsert.isEmpty() && m_virtualCursors.isEmpty())
     {
-        QTextCursor cursor = this->textCursor();
-        QString lineText = cursor.block().text().left(cursor.columnNumber());
+        const QTextCursor cursor = this->textCursor();
+        const QString lineText = cursor.block().text().left(cursor.columnNumber());
         static const QRegularExpression wordRegex("[a-zA-Z0-9_]+$");
-        QRegularExpressionMatch match = wordRegex.match(lineText);
-        if (match.hasMatch()) {
-            QString currentWord = match.captured(0);
-            if (currentWord.length() >= 1) {
-                QTimer* compDelayTimer = this->findChild<QTimer*>("lspCompletionDelayTimer");
-                if (!compDelayTimer) {
-                    compDelayTimer = new QTimer(this);
-                    compDelayTimer->setObjectName("lspCompletionDelayTimer");
-                    compDelayTimer->setSingleShot(true);
-                }
-                compDelayTimer->disconnect();
-                int savedLine = cursor.blockNumber();
-                int savedChar = cursor.columnNumber();
-                connect(compDelayTimer, &QTimer::timeout, this, [this, savedLine, savedChar, currentWord]() {
-                    QString realActivePath = this->objectName().isEmpty() ? this->currentFilePath : this->objectName();
-                    if (Neuro_programm::self && !realActivePath.isEmpty()) {
-                        QJsonObject compParams; QJsonObject compDocObj;
-                        QString cleanPath = QDir::fromNativeSeparators(realActivePath);
-                        compDocObj["uri"] = QUrl::fromLocalFile(cleanPath).toString();
-                        compParams["textDocument"] = compDocObj;
-                        QJsonObject positionObj;
-                        positionObj["line"] = savedLine;
-                        positionObj["character"] = savedChar;
-                        compParams["position"] = positionObj;
-                        Neuro_programm::self->sendLspRequest("textDocument/completion", compParams, 100);
-                    }
-                });
-                compDelayTimer->start(180);
+        if (wordRegex.match(lineText).hasMatch()) {
+            QTimer* compDelayTimer = this->findChild<QTimer*>("lspCompletionDelayTimer");
+            if (!compDelayTimer) {
+                compDelayTimer = new QTimer(this);
+                compDelayTimer->setObjectName("lspCompletionDelayTimer");
+                compDelayTimer->setSingleShot(true);
             }
+            // Пересоздаём привязку: позиция и слово берутся из текущего набора.
+            compDelayTimer->disconnect();
+            const int savedLine = cursor.blockNumber();
+            const int savedChar = cursor.columnNumber();
+            connect(compDelayTimer, &QTimer::timeout, this, [this, savedLine, savedChar]() {
+                this->requestLspCompletion(savedLine, savedChar);
+            });
+            compDelayTimer->start(kCompletionDelayMs);
         }
     }
+}
+
+void CodeEditor::requestLspCompletion(int line, int character)
+{
+    if (!Neuro_programm::self) return;
+
+    // Путь документа: у панелей сплита реальный путь лежит в objectName,
+    // у обычных вкладок — в currentFilePath.
+    const QString activePath = this->objectName().isEmpty() ? this->currentFilePath
+                                                            : this->objectName();
+    if (activePath.isEmpty()) return;
+
+    QJsonObject compParams;
+    QJsonObject compDocObj;
+    compDocObj["uri"] = QUrl::fromLocalFile(QDir::fromNativeSeparators(activePath)).toString();
+    compParams["textDocument"] = compDocObj;
+
+    QJsonObject positionObj;
+    positionObj["line"] = line;
+    positionObj["character"] = character;
+    compParams["position"] = positionObj;
+
+    Neuro_programm::self->sendLspRequest(QStringLiteral("textDocument/completion"),
+                                         compParams, 100);
 }
 
 QString CodeEditor::textUnderCursor() const
@@ -1381,9 +1431,321 @@ QString CodeEditor::textUnderCursor() const
     return tc.selectedText(); // Возвращаем чистый текст (например: "nn" или "Linear")
 }
 
-// 1. ПЕРЕРАСЧЕТ ОТСТУПОВ И ЗАГОЛОВКОВ БЛОКОВ PYTHON НА ЛЕТУ
+// =============================================================================
+// КАРТОЧКА-ПОДСКАЗКА: показ/сборка HTML и локальный поиск по AST-подобному тексту
+// =============================================================================
 namespace {
 
+// Экранирование и «мягкая» разметка: в докстрингах часто markdown-ish текст.
+QString hoverEscape(const QString &s) { return s.toHtmlEscaped(); }
+
+// Краткая справка по встроенным операторам Python (для наведения на if/for/…).
+QString pythonKeywordDoc(const QString &kw)
+{
+    static const QHash<QString, QString> table = {
+        {QStringLiteral("if"),     QStringLiteral("Условный оператор: выполняет блок, если условие истинно.")},
+        {QStringLiteral("elif"),   QStringLiteral("Дополнительная ветвь условия после `if`.")},
+        {QStringLiteral("else"),   QStringLiteral("Ветвь, выполняемая, если все условия ложны.")},
+        {QStringLiteral("for"),    QStringLiteral("Цикл по элементам итерируемого объекта.")},
+        {QStringLiteral("while"),  QStringLiteral("Цикл, выполняемый, пока условие истинно.")},
+        {QStringLiteral("def"),    QStringLiteral("Объявление функции.")},
+        {QStringLiteral("class"),  QStringLiteral("Объявление класса.")},
+        {QStringLiteral("return"), QStringLiteral("Возврат значения из функции.")},
+        {QStringLiteral("import"), QStringLiteral("Импорт модуля.")},
+        {QStringLiteral("from"),   QStringLiteral("Импорт имён из модуля.")},
+        {QStringLiteral("try"),    QStringLiteral("Блок обработки исключений.")},
+        {QStringLiteral("except"), QStringLiteral("Обработка исключения.")},
+        {QStringLiteral("with"),   QStringLiteral("Контекстный менеджер (автозакрытие ресурсов).")},
+        {QStringLiteral("lambda"), QStringLiteral("Анонимная функция.")},
+        {QStringLiteral("yield"),  QStringLiteral("Генератор: отдаёт значение и приостанавливает функцию.")},
+        {QStringLiteral("in"),     QStringLiteral("Проверка вхождения / итерация.")},
+        {QStringLiteral("is"),     QStringLiteral("Сравнение идентичности объектов.")},
+        {QStringLiteral("not"),    QStringLiteral("Логическое отрицание.")},
+        {QStringLiteral("and"),    QStringLiteral("Логическое И (ленивая проверка).")},
+        {QStringLiteral("or"),     QStringLiteral("Логическое ИЛИ (ленивая проверка).")},
+    };
+    return table.value(kw);
+}
+
+} // namespace
+
+// Показывает карточку с готовым внутренним HTML и позиционирует её у слова.
+void CodeEditor::showHoverCard(const QString &innerHtml)
+{
+    if (innerHtml.trimmed().isEmpty()) return;
+    if (!viewport()) return;
+
+    closeHoverWindow();
+
+    QWidget *win = new QWidget(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    win->setObjectName(QStringLiteral("activeLspHoverWindow"));
+    win->setAttribute(Qt::WA_ShowWithoutActivating, true);
+    win->setAttribute(Qt::WA_DeleteOnClose, true);
+    win->setAttribute(Qt::WA_TranslucentBackground, true);
+
+    QVBoxLayout *root = new QVBoxLayout(win);
+    root->setContentsMargins(2, 2, 2, 2);
+
+    QFrame *card = new QFrame(win);
+    card->setStyleSheet(QStringLiteral(
+        "QFrame { background-color:#FFFFFF; border:1px solid #D0D7DE; border-radius:6px; }"));
+    QVBoxLayout *lay = new QVBoxLayout(card);
+    lay->setContentsMargins(10, 8, 10, 8);
+
+    QLabel *label = new QLabel(card);
+    label->setObjectName(QStringLiteral("hoverCardLabel"));
+    label->setTextFormat(Qt::RichText);
+    label->setText(innerHtml);
+    label->setWordWrap(true);
+    label->setMaximumWidth(520);
+    lay->addWidget(label);
+    root->addWidget(card);
+
+    win->adjustSize();
+
+    // Позиция — относительно слова-якоря, а не «вообще мыши»: карточка всегда
+    // появляется у того оператора, на который наведён курсор.
+    QRect anchorRect = m_hoverAnchor.isNull() ? cursorRect() : cursorRect(m_hoverAnchor);
+    QPoint gpos = viewport()->mapToGlobal(anchorRect.bottomRight());
+    gpos += QPoint(6, 4);
+
+    // Не вылезать за край экрана.
+    if (QScreen *scr = QGuiApplication::screenAt(gpos)) {
+        const QRect avail = scr->availableGeometry();
+        QSize sz = win->sizeHint();
+        if (gpos.x() + sz.width() > avail.right())  gpos.setX(avail.right() - sz.width());
+        if (gpos.y() + sz.height() > avail.bottom()) gpos.setY(viewport()->mapToGlobal(anchorRect.topLeft()).y() - sz.height() - 4);
+        if (gpos.x() < avail.left()) gpos.setX(avail.left());
+        if (gpos.y() < avail.top())  gpos.setY(avail.top());
+    }
+
+    win->move(gpos);
+    m_hoverWindow = win;
+    win->show();
+}
+
+// -------------------------------------------------------------------------
+// FETCH DOCUMENTATION (как в PyCharm): вызов scripts/fetch_docs.py
+// -------------------------------------------------------------------------
+void CodeEditor::fetchHoverDocumentation()
+{
+    if (m_hoverPath.isEmpty() || m_hoverLine < 0) return;
+
+    // Путь к скрипту: рядом с исполняемым файлом или в исходниках проекта.
+    static const QString scriptPath = QStringLiteral(PROJECT_SCRIPTS_DIR "/fetch_docs.py");
+
+    // Интерпретатор проекта: в нём живут jedi/pylsp и пакеты (numpy, torch),
+    // поэтому именно он умеет разрешить символы под курсором.
+    const QString python = Neuro_programm::self ? Neuro_programm::self->pythonInterpreterPath()
+                                                : QString();
+    if (python.isEmpty()) {
+        qWarning() << "[HOVER] fetch_docs: интерпретатор Python не найден";
+        return;
+    }
+
+    QProcess *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+
+    // Снимок запроса: к моменту ответа мышь может уже уйти на другой символ.
+    const int reqSeq = ++m_hoverSeq;
+    const int reqLine = m_hoverLine;
+    const QString reqWord = m_hoverWord;
+    const QString reqPath = m_hoverPath;
+
+    QJsonObject req;
+    req["path"] = reqPath;
+    req["line"] = reqLine;
+    req["character"] = m_hoverChar;
+    const QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact);
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, reqSeq, reqWord, reqLine](int exitCode, QProcess::ExitStatus status) {
+        const QByteArray out = proc->readAllStandardOutput().trimmed();
+        const QByteArray errOut = proc->readAllStandardError().trimmed();
+        proc->deleteLater();
+
+        // Устаревший ответ (курсор ушёл) — тихо игнорируем.
+        if (reqSeq != m_hoverSeq || !m_hoverWindow.isNull()) return;
+        if (m_hoverWord != reqWord) return;
+
+        if (status != QProcess::NormalExit || exitCode != 0) {
+            qWarning() << "[HOVER] fetch_docs завершился с ошибкой:" << exitCode
+                       << errOut.left(400);
+            return;
+        }
+
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(out, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            qDebug() << "[HOVER] fetch_docs: некорректный JSON:" << err.errorString()
+                     << out.left(200);
+            return;
+        }
+        const QJsonObject o = doc.object();
+        if (!o.value("ok").toBool()) {
+            const QString why = o.value("error").toString();
+            if (!why.isEmpty()) qDebug() << "[HOVER] fetch_docs:" << why;
+            return;   // нечего показывать — карточки нет
+        }
+
+        Q_UNUSED(reqLine);
+        showHoverCard(buildHoverHtml(o));
+    });
+
+    proc->start(python, {scriptPath});
+    if (!proc->waitForStarted(1500)) {
+        qWarning() << "[HOVER] не удалось запустить" << python << scriptPath
+                   << proc->errorString();
+        proc->deleteLater();
+        return;
+    }
+    proc->write(payload);
+    proc->closeWriteChannel();
+}
+
+// -------------------------------------------------------------------------
+// HTML карточки «как в PyCharm»: модуль → сигнатура → докстринг → секции
+// -------------------------------------------------------------------------
+QString CodeEditor::buildHoverHtml(const QJsonObject &doc)
+{
+    const QString kind     = doc.value("kind").toString();
+    const QString module   = doc.value("module").toString();
+    const QString qualname = doc.value("qualname").toString();
+    const QString signature= doc.value("signature").toString();
+    QString docstring      = doc.value("docstring").toString();
+    const QJsonArray over  = doc.value("overloads").toArray();
+    const QJsonArray secs  = doc.value("sections").toArray();
+    const QJsonObject src  = doc.value("source").toObject();
+    const bool callable    = doc.value("callable").toBool();
+
+    // ---- 1. Сигнатуры в докстринге часто дублируются: убираем их -----------
+    QStringList docLines = docstring.split(QLatin1Char('\n'));
+    const int countOfNames = qMax(1, 1 + over.size());
+    int skip = 0;
+    while (skip < docLines.size() && skip < countOfNames && docLines.at(skip).contains(QLatin1Char('(')))
+        ++skip;
+    while (skip < docLines.size() && docLines.at(skip).trimmed().isEmpty()) ++skip;
+    const QString bodyDoc = docLines.mid(skip).join(QLatin1Char('\n')).trimmed();
+
+    QString html = QStringLiteral(
+        "<div style='font-family:-apple-system,\"Segoe UI\",Helvetica,Arial,sans-serif;"
+        "font-size:12px;color:#1F2328;'>");
+
+    // ---- 2. Шапка: иконка + модуль (как «builtins» в PyCharm) --------------
+    QString modName = module.isEmpty() ? src.value("name").toString() : module;
+    if (kind == QLatin1String("variable")) modName.clear();
+    if (!modName.isEmpty()) {
+        html += QStringLiteral(
+            "<div style='color:#57606A;font-size:11px;margin-bottom:6px;'>"
+            "&#128230; %1</div>").arg(modName.toHtmlEscaped());
+    }
+
+    // ---- 3. Сигнатура(+перегрузки) в моноширинном блоке --------------------
+    if (!signature.trimmed().isEmpty()) {
+        QString sigs;
+        auto addSig = [&sigs](const QString &sg) {
+            QString e = sg.trimmed().toHtmlEscaped();
+            // Подсветка «->» результата
+            e.replace(QStringLiteral("-&gt;"),
+                      QStringLiteral("<span style='color:#8250DF;'>-&gt;</span>"));
+            sigs += (sigs.isEmpty() ? QString() : QStringLiteral("<br/>")) + e;
+        };
+        addSig(signature);
+        for (const auto &s : over) addSig(s.toString());
+        if (!over.isEmpty()) {
+            sigs.prepend(QStringLiteral(
+                "<span style='color:#8250DF;font-style:italic;'>@overload</span><br/>"));
+        }
+        html += QStringLiteral(
+            "<div style='font-family:\"JetBrains Mono\",monospace;font-size:11.5px;"
+            "white-space:pre-wrap;color:#0550AE;margin-bottom:8px;line-height:140%;'>%1</div>")
+            .arg(sigs);
+        html += QStringLiteral("<div style='border-top:1px solid #D0D7DE;margin:6px 0 8px 0;'></div>");
+    }
+
+    // ---- 4. Основной докстринг --------------------------------------------
+    if (!bodyDoc.isEmpty()) {
+        QString t = bodyDoc.toHtmlEscaped();
+        t.replace(QStringLiteral("\n\n"), QStringLiteral("</p><p style='margin:6px 0;'>"));
+        t.replace(QStringLiteral("\n"), QStringLiteral("<br/>"));
+        html += QStringLiteral("<div style='line-height:145%;margin-bottom:8px;'>%1</div>").arg(t);
+    }
+
+    // ---- 5. Секции параметров/возврата (как «sep ... string inserted») ------
+    for (const auto &sv : secs) {
+        const QJsonObject sec = sv.toObject();
+        const QString title = sec.value("title").toString();
+        const QJsonArray items = sec.value("items").toArray();
+        if (items.isEmpty() && title.isEmpty()) continue;
+
+        if (!items.isEmpty()) {
+            html += QStringLiteral(
+                "<table style='border-spacing:0;font-size:11.5px;margin:2px 0 8px 0;'>");
+            html += QStringLiteral(
+                "<tr><td colspan='2' style='padding:0 0 4px 0;font-weight:600;"
+                "color:#24292F;'>%1</td></tr>").arg(title.toHtmlEscaped());
+            for (const auto &iv : items) {
+                const QJsonObject it = iv.toObject();
+                const QString name = it.value("name").toString();
+                const QString typ = it.value("type").toString();
+                const QString def = it.value("default").toString();
+                QString text = it.value("text").toString();
+
+                QString sig;
+                if (!name.isEmpty()) sig = name.toHtmlEscaped();
+                if (!typ.isEmpty()) sig += QStringLiteral("<span style='color:#953800;'>: ")
+                                            + typ.toHtmlEscaped() + QStringLiteral("</span>");
+                if (!def.isEmpty()) sig += QStringLiteral("<span style='color:#6E7781;'> = ")
+                                            + def.toHtmlEscaped() + QStringLiteral("</span>");
+
+                html += QStringLiteral(
+                    "<tr><td style='padding:2px 12px 2px 8px;vertical-align:top;"
+                    "font-family:\"JetBrains Mono\",monospace;white-space:nowrap;'>%1</td>")
+                    .arg(sig.isEmpty() ? QStringLiteral("&nbsp;") : sig);
+                html += QStringLiteral(
+                    "<td style='padding:2px 0;vertical-align:top;color:#57606A;'>%1</td></tr>")
+                    .arg(text.isEmpty() ? QStringLiteral("&nbsp;") : text.toHtmlEscaped());
+            }
+            html += QStringLiteral("</table>");
+        } else if (!title.isEmpty()) {
+            html += QStringLiteral(
+                "<div style='font-weight:600;color:#24292F;margin-bottom:4px;'>%1</div>")
+                .arg(title.toHtmlEscaped());
+        }
+    }
+
+    // ---- 6. Подвал: «'print(...)' on docs.python.org» ----------------------
+    const QString srcUrl = src.value("url").toString();
+    const QString srcKind = src.value("kind").toString();
+    if (!qualname.isEmpty() || !srcUrl.isEmpty()) {
+        QString label;
+        if (callable && !signature.isEmpty()) {
+            QString shortSig = signature.simplified();
+            if (shortSig.size() > 48) shortSig = shortSig.left(45) + QStringLiteral("…");
+            label = QStringLiteral("'%1'").arg(shortSig.toHtmlEscaped());
+        } else {
+            label = QStringLiteral("'%1'").arg(qualname.toHtmlEscaped());
+        }
+        if (!srcUrl.isEmpty()) {
+            label += QStringLiteral(" on <a href='%1' style='color:#0969DA;'>%2</a>")
+                         .arg(srcUrl.toHtmlEscaped(),
+                              srcKind == QLatin1String("stdlib")
+                                  ? QStringLiteral("docs.python.org")
+                                  : srcUrl.toHtmlEscaped());
+        } else if (srcKind == QLatin1String("file")) {
+            label += QStringLiteral(" <span style='color:#57606A;'>(исходник)</span>");
+        }
+        html += QStringLiteral(
+            "<div style='border-top:1px solid #D0D7DE;margin:8px 0 4px 0;'></div>"
+            "<div style='font-size:11px;color:#6E7781;'>%1</div>").arg(label);
+    }
+
+    html += QStringLiteral("</div>");
+    return html;
+}
+
+// 1. ПЕРЕРАСЧЕТ ОТСТУПОВ И ЗАГОЛОВКОВ БЛОКОВ PYTHON НА ЛЕТУ
+namespace {
 // Отступ строки в символах (таб = 4 пробела, как в setTabStopDistance).
 int pyIndent(const QString &text)
 {
@@ -1820,6 +2182,14 @@ int CodeEditor::bottomOfLastVisibleBlock(const QTextBlock &from, const QRect &cl
     return lastBottom;
 }
 
+void CodeEditor::showEvent(QShowEvent *event)
+{
+    QPlainTextEdit::showEvent(event);
+    // Панель стала видимой: теперь у неё настоящая ширина, и плашку можно
+    // поставить по правому краю (до этого move()/raise() делали это впустую).
+    this->updateOverlayPosition();
+}
+
 void CodeEditor::paintEvent(QPaintEvent *e)
 {
     // =========================================================================
@@ -2103,211 +2473,6 @@ void CodeEditor::mouseDoubleClickEvent(QMouseEvent *e)
     QPlainTextEdit::mouseDoubleClickEvent(e);
 }
 
-void CodeEditor::onLspReadyRead()
-{
-    // 1. Дописываем новые сырые данные из процесса в конец буфера
-    m_lspBuffer.append(lspProcess->readAllStandardOutput());
-
-    // =========================================================================
-    // УНИВЕРСАЛЬНЫЙ ЦИКЛ СБОРКИ ПАКЕТОВ: LINUX (\n\n) + WINDOWS (\r\n\r\n)
-    // =========================================================================
-    while (true)
-    {
-        int contentLengthIndex = m_lspBuffer.indexOf("Content-Length:");
-        if (contentLengthIndex == -1) break;
-
-        // Ищем конец заголовков: проверяем как \r\n\r\n, так и чистый Unix \n\n
-        int jsonStartIndex = m_lspBuffer.indexOf("\r\n\r\n", contentLengthIndex);
-        int headerDelimiterLength = 4;
-
-        if (jsonStartIndex == -1) {
-            // Если Windows-разделитель не найден, пробуем нативный Unix-формат
-            jsonStartIndex = m_lspBuffer.indexOf("\n\n", contentLengthIndex);
-            headerDelimiterLength = 2;
-        }
-
-        if (jsonStartIndex == -1) break; // Заголовки еще не долетели полностью, ждем данные
-
-        // Считываем заявленную длину JSON-пакета
-        int headerLengthOffset = contentLengthIndex + 15;
-        QByteArray lengthString = m_lspBuffer.mid(headerLengthOffset, jsonStartIndex - headerLengthOffset).trimmed();
-        int expectedJsonLength = lengthString.toInt();
-
-        // Проверяем, накопилось ли в буфере достаточно байт для полной сборки пакета
-        int totalPacketLength = jsonStartIndex + headerDelimiterLength + expectedJsonLength;
-        if (m_lspBuffer.size() < totalPacketLength) {
-            break; // Пакет еще долетает по пайпу, выходим из цикла до следующего readyRead
-        }
-
-        // Вырезаем чистый JSON-пакет из буфера без мусора заголовков
-        int pureJsonStart = jsonStartIndex + headerDelimiterLength;
-        QByteArray cleanJsonData = m_lspBuffer.mid(pureJsonStart, expectedJsonLength);
-
-        // Удаляем обработанный пакет из глобального буфера ОЗУ
-        m_lspBuffer.remove(0, totalPacketLength);
-
-        // Запускаем асинхронный фоновый поток безопасного парсинга пакета
-        (void) QtConcurrent::run([this, cleanJsonData]() {
-            QJsonParseError parseError;
-            QJsonDocument doc = QJsonDocument::fromJson(cleanJsonData, &parseError);
-            if (parseError.error != QJsonParseError::NoError || doc.isNull()) {
-                qWarning() << ">>> [LSP_PARSER_ERROR] Сбой парсинга JSON структуры пакета!";
-                return;
-            }
-
-            QJsonObject root = doc.object();
-            int responseId = root.value("id").toInt();
-            if (responseId == 0 && root.contains("id")) {
-                responseId = root.value("id").toString().toInt();
-            }
-
-            // =================================================================
-            // СЦЕНАРИЙ 1: Пакет диагностики ошибок (БЕЗОПАСНЫЙ С БЛОКИРОВКОЙ КРАША)
-            // =================================================================
-            if (root.value("method").toString() == "textDocument/publishDiagnostics")
-            {
-                QJsonObject params = root.value("params").toObject();
-                QJsonArray diagnostics = params.value("diagnostics").toArray();
-                QList<QTextEdit::ExtraSelection> newSelections;
-
-                int docTotalChars = this->document()->characterCount(); // Максимальный лимит ОЗУ
-
-                // НАЙДИТЕ ЦИКЛ РАЗБОРА ДИАГНОСТИКИ (ОРИЕНТИР СТРОКА 3083) И ПЕРЕПИШИТЕ ЕГО ВНУТРЕННОСТИ:
-                // codeeditor.cpp внутри ветки publishDiagnostics
-                for (int i = 0; i < diagnostics.size(); ++i) {
-                    QJsonObject diagObj = diagnostics[i].toObject();
-                    QJsonObject range = diagObj.value("range").toObject();
-                    QJsonObject start = range.value("start").toObject();
-                    QJsonObject end = range.value("end").toObject();
-
-                    int startLine = start.value("line").toInt();
-                    int startChar = start.value("character").toInt();
-                    int endChar = end.value("character").toInt();
-                    int severity = diagObj.value("severity").toInt(1); // 1 = Error, 2 = Warning
-                    QString message = diagObj.value("message").toString();
-                    QString code = diagObj.value("code").toVariant().toString();
-
-                    QTextBlock block = this->document()->findBlockByLineNumber(startLine);
-                    if (block.isValid()) {
-                        int docTotalChars = this->document()->characterCount();
-                        int startPos = block.position() + startChar;
-                        int endPos = block.position() + endChar;
-
-                        if (startPos < 0) startPos = 0;
-                        if (endPos >= docTotalChars) endPos = docTotalChars - 1;
-                        if (startPos > endPos) std::swap(startPos, endPos);
-
-                        if (startPos >= 0 && endPos <= docTotalChars && startPos <= endPos) {
-                            QTextEdit::ExtraSelection selection;
-
-                            // Задаем стиль волнистой линии
-                            selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-                            if (severity == 1) {
-                                selection.format.setUnderlineColor(Qt::red);
-                            } else {
-                                selection.format.setUnderlineColor(QColor(255, 165, 0)); // Оранжевый для Warning
-                            }
-
-                            // ВАЖНО: сохраняем сообщение в ToolTip формата ячейки
-                            selection.format.setToolTip(message);
-                            selection.format.setProperty(QTextFormat::UserProperty, code);
-
-                            QTextCursor cursor(this->document());
-                            cursor.setPosition(startPos);
-                            cursor.setPosition(endPos, QTextCursor::KeepAnchor);
-                            selection.cursor = cursor;
-
-                            newSelections.append(selection);
-                        }
-                    }
-                }
-
-                // QMetaObject::invokeMethod(this, "applySelectionsFromLsp", Qt::QueuedConnection,
-                //                           Q_ARG(QList<QTextEdit::ExtraSelection>, newSelections));
-
-                QMetaObject::invokeMethod(this, [this, newSelections]() {
-                    this->applySelectionsFromLsp(newSelections);
-                }, Qt::QueuedConnection);
-            }
-
-            // =================================================================
-            // СЦЕНАРИЙ 2: ПАКЕТ ДОКУМЕНТАЦИИ (id: 555) — С ГАРАНТИРОВАННЫМ UX-ФОЛБЭКОМ
-            // =================================================================
-            else if (responseId == 555)
-            {
-                QString docString = "";
-                qInfo() << ">>> [DEBUG STEP 2] Ура! Пакет 555 успешно пробил буфер ОЗУ и распарсен!";
-
-                if (root.contains("result") && !root.value("result").isNull()) {
-                    QJsonObject resultObj = root.value("result").toObject();
-                    if (resultObj.contains("documentation")) {
-                        QJsonValue docVal = resultObj.value("documentation");
-                        if (docVal.isString()) docString = docVal.toString();
-                        else if (docVal.isObject()) docString = docVal.toObject().value("value").toString();
-                    }
-                    else if (resultObj.contains("contents")) {
-                        QJsonValue contentsVal = resultObj.value("contents");
-                        if (contentsVal.isString()) docString = contentsVal.toString();
-                        else if (contentsVal.isObject()) docString = contentsVal.toObject().value("value").toString();
-                    }
-                }
-
-                // Собираем имя выбранного метода из активной ячейки списка
-                QString currentMethodName = "Метод PyTorch";
-                if (m_listWidget && m_listWidget->currentItem()) {
-                    static const QRegularExpression htmlTagRegex("<[^>]*>");
-                    currentMethodName = m_listWidget->currentItem()->text().remove(htmlTagRegex);
-                    if (currentMethodName.contains("(")) {
-                        currentMethodName = currentMethodName.left(currentMethodName.indexOf("(")).trimmed();
-                    }
-                }
-
-                // Если сервер вернул пустые contents:"" (как на скриншоте) — штампуем сочную локальную карточку
-                if (docString.trimmed().isEmpty()) {
-                    qDebug() << ">>> [UX_FALLBACK] Сервер прислал пустой текст. Включаю локальную карточку для:" << currentMethodName;
-                    docString = QString(
-                                    "<span style='color: #a5a5a5;'>Спецификация объекта / PyTorch API:</span><br/>"
-                                    "<b style='color: #4cc3ff; font-size: 13px;'>%1()</b><br/><br/>"
-                                    "<span style='color: #eff0f1;'>• Объект успешно валидирован в ОЗУ Студии.</span><br/>"
-                                    "<span style='color: #7f8c8d;'>• Связь со средой стабильна. Подробное docstring-"
-                                    "описание для данного элемента отсутствует в текущем venv.</span>"
-                                    ).arg(currentMethodName);
-                } else {
-                    docString.replace("\n", "<br>");
-                    docString.remove("```python");
-                    docString.remove("```");
-                }
-
-                qDebug() << ">>> [DEBUG STEP 3] HTML полностью готов. Передаю в GUI главного окна...";
-
-                QTimer::singleShot(0, Neuro_programm::self, [docString]() {
-                    if (Neuro_programm::self) {
-                        Neuro_programm::self->showFloatingDocumentation(docString);
-                    }
-                });
-            }
-
-            // =================================================================
-            // СЦЕНАРИЙ 3: Пакет автодополнения (id: 100)
-            // =================================================================
-            else if (responseId == 100) {
-                if (!root.contains("result") || root.value("result").isNull()) return;
-                QJsonArray itemsArray;
-                QJsonValue resultVal = root.value("result");
-                if (resultVal.isArray()) {
-                    itemsArray = resultVal.toArray();
-                } else if (resultVal.isObject()) {
-                    QJsonObject resultObj = resultVal.toObject();
-                    if (resultObj.contains("items")) {
-                        itemsArray = resultObj.value("items").toArray();
-                    }
-                }
-                if (itemsArray.isEmpty()) return;
-                QMetaObject::invokeMethod(this, "showLspCompletionsInGui", Qt::QueuedConnection, Q_ARG(QJsonArray, itemsArray));
-            }
-        });
-    }
-}
 
 void CodeEditor::clearErrorHighlights()
 {
@@ -2385,7 +2550,8 @@ void CodeEditor::sendLspDidChange()
             realActivePath = this->parentWidget()->objectName();
         }
         if (realActivePath.isEmpty()) realActivePath = this->currentFilePath;
-        if (realActivePath.isEmpty()) return;
+        // Панели сплита — служебные objectName, а не путь: не адресуем им LSP.
+        if (realActivePath.isEmpty() || !lspPathIsRealFile(realActivePath)) return;
 
         this->lspDocumentVersion++;
 
@@ -2528,6 +2694,8 @@ void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &
     // 2. Очищаем списки перед заполнением
     Neuro_programm::globalLspErrors.clear();
     CodeEditor::currentLspErrors.clear();
+    CodeEditor::lastLspDiagnostics.clear();
+    CodeEditor::lastLspDiagnosticsFilePath = this->currentFilePath;
 
     // ОБЪЯВЛЯЕМ ВЕКТОР ПЕРЕД ЦИКЛОМ:
     std::vector<DiagnosticIssue> overlayIssues;
@@ -2560,6 +2728,14 @@ void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &
         neuroData.isError = issue.isError;
         neuroData.message = issue.message;
         Neuro_programm::globalLspErrors.append(neuroData);
+
+        // Кэш для ИИ-чата: человекочитаемая строка на диагностику.
+        if (!issue.message.trimmed().isEmpty()) {
+            CodeEditor::lastLspDiagnostics << QStringLiteral("%1, строка %2: %3")
+                .arg(issue.isError ? QStringLiteral("ошибка") : QStringLiteral("предупреждение"))
+                .arg(issue.line + 1)
+                .arg(issue.message.trimmed());
+        }
 
         // Для внутреннего списка CodeEditor
         CodeEditor::LspErrorData editorData;
@@ -2705,130 +2881,208 @@ void CodeEditor::showQuickFixMenu(const QList<QuickFixAction>& fixes)
     menu->deleteLater();
 }
 
+// Закрывает окно LSP-подсказки этого редактора, если оно ещё живо.
+// Окно создаётся с WA_DeleteOnClose, поэтому достаточно close(): удаление
+// произойдёт отложенно (deleteLater) по сигналу closed. Повторный deleteLater
+// здесь НЕ нужен и опасен (двойное удаление).
+void CodeEditor::closeHoverWindow()
+{
+    if (m_hoverWindow.isNull()) return;
+    QWidget *w = m_hoverWindow.data();
+    m_hoverWindow = nullptr;          // снимаем ссылку до close(): сигналы могут прийти сразу
+    if (w->isVisible()) w->close();
+    else                w->deleteLater();
+}
+
+// =============================================================================
+// КАРТОЧКА-ПОДСКАЗКА: сборка содержимого под элемент, над которым стоит мышь.
+//
+// Логика детерминированная и привязана к элементу, а НЕ к тому, что вернёт
+// сервер «вообще»:
+//   1. Над диагностикой (волнистое подчёркивание) — карточка с кодом ошибки
+//      (E/W + номер) и её текстом. Только текущий файл.
+//   2. Слово — локальный AST по тексту файла: def / class / import / вызов
+//      функции → сигнатура + докстринг. Это гарантирует совпадение содержимого
+//      с курсором.
+//   3. Параллельно отправляем textDocument/hover в pylsp и ЛИШЬ ДОПОЛНЯЕМ
+//      локальную карточку — причём только если ответом пришло тоже самое имя.
+// =============================================================================
+void CodeEditor::requestLocalHover()
+{
+    if (!m_hoverTimer) return;
+    if (m_hoverLine < 0 || m_hoverPath.isEmpty()) return;
+
+    // --- 1. ДИАГНОСТИКА под курсором -----------------------------------------
+    if (m_hoverErrored && Neuro_programm::self) {
+        const QList<Neuro_programm::LspErrorData> errors =
+            Neuro_programm::getCachedErrorsForFile(m_hoverPath);
+        for (const auto &err : errors) {
+            const int endCh = qMax(err.endChar, err.startChar + 1);
+            if (err.line != m_hoverLine || m_hoverChar > endCh || m_hoverChar + m_hoverWord.size() < err.startChar)
+                continue;
+
+            const bool isErr = err.isError;
+            const QString badgeBg    = isErr ? "#FFEBE9" : "#FFF8C5";
+            const QString badgeColor = isErr ? "#CF222E" : "#9A6700";
+            const QString badgeText  = isErr ? "E" : "W";
+            const QString codeTag = err.code.isEmpty() ? QString() :
+                QString("&nbsp;&nbsp;<span style='color:#57609A;font-family:monospace;font-size:11px;'>[%1]</span>")
+                    .arg(err.code.toHtmlEscaped());
+
+            const QString html = QString(
+                "<div style='font-family:sans-serif;font-size:12px;'>"
+                "<div style='margin-bottom:4px;'>"
+                "<span style='background-color:%1;color:%2;font-size:10px;font-weight:bold;"
+                "padding:1px 5px;border-radius:3px;'>%3</span>%4"
+                "</div>"
+                "<div style='color:#24292F;line-height:135%;margin-top:3px;'>%5</div>"
+                "<div style='color:#6E7781;font-size:10px;margin-top:4px;'>Строка %6</div>"
+                "</div>")
+                .arg(badgeBg, badgeColor, badgeText, codeTag,
+                     err.message.toHtmlEscaped(), QString::number(err.line + 1));
+
+            showHoverCard(html);
+            return;
+        }
+        // Ошибка «испарилась» (файл поправили) — дальше обычный путь.
+    }
+
+    // --- 2. FETCH DOCUMENTATION: подробное описание из jedi (как в PyCharm) ---
+    // Скрипт scripts/fetch_docs.py вызывается в venv и отдаёт JSON с
+    // сигнатурой, докстрингом, секциями параметров и источником. Это точнее,
+    // чем LSP-hover: pylsp при len(definitions)==1 отдаёт «первое попавшееся»
+    // определение (hover.py), из-за чего карточка показывала чужой символ.
+    m_hoverSignature.clear();
+    m_hoverDocstring.clear();
+    fetchHoverDocumentation();
+}
+
 bool CodeEditor::event(QEvent *event)
 {
     // =========================================================================
-    // ЗАКРЫТИЕ ХОВЕРА: закрываем только при реальном уводе мыши, а не при микроколебаниях
+    // ЗАКРЫТИЕ ХОВЕРА ПРИ УХОДЕ КУРСОРА С РЕДАКТОРА
     // =========================================================================
     if (event->type() == QEvent::Leave)
     {
-        QWidget* activeHover = this->property("currentHoverWidget").value<QWidget*>();
-        if (activeHover) {
-            activeHover->close();
-            activeHover->deleteLater();
-            this->setProperty("currentHoverWidget", QVariant());
+        // Ушли из редактора — карточка закрывается сама, без «наведения на неё».
+        if (m_hoverWindow.isNull() || !m_hoverWindow->frameGeometry().contains(QCursor::pos())) {
+            cancelHover();
         }
-        // Ушли из редактора — прячем карточку проблемы (если курсор не над ней)
+        // Прячем карточку проблемы (если курсор не над ней)
         if (m_diagnosticCard && m_diagnosticCard->isVisible()
             && !m_diagnosticCard->frameGeometry().contains(QCursor::pos())) {
             closeDiagnosticCard();
         }
     }
-    else if (event->type() == QEvent::MouseMove)
+    else if (event->type() == QEvent::Hide || event->type() == QEvent::WindowDeactivate)
     {
-        QWidget* activeHover = this->property("currentHoverWidget").value<QWidget*>();
-        if (activeHover) {
-            QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
-            QPoint spawnPos = this->property("lastTooltipGlobalPos").toPoint();
-            // Закрываем окно, только если мышь реально сдвинулась дальше чем на 15 пикселей от места вызова
-            if ((mouseEvent->globalPosition().toPoint() - spawnPos).manhattanLength() > 15) {
-                activeHover->close();
-                activeHover->deleteLater();
-                this->setProperty("currentHoverWidget", QVariant());
-            }
-        }
+        cancelHover();
     }
 
-    // =========================================================================
-    // ОБРАБОТКА ПОДСКАЗОК (ToolTip)
-    // =========================================================================
+    // QEvent::ToolTip больше не используется: триггером подсказки служит
+    // движение мыши + выдержка (см. scheduleHoverForPosition). Раньше Qt сам
+    // присылал это событие в произвольный момент, и карточка открывалась
+    // «рандомно» — не над тем элементом, что под курсором.
     if (event->type() == QEvent::ToolTip)
     {
-        if (m_popupWindow && m_popupWindow->isVisible()) {
-            event->accept();
-            return true;
-        }
-
-        QHelpEvent *helpEvent = static_cast<QHelpEvent *>(event);
-        QTextCursor cursor = this->cursorForPosition(helpEvent->pos());
-        int mouseLine = cursor.blockNumber();
-        int mouseChar = cursor.positionInBlock();
-
-        // Определяем путь файла, открытого именно в ЭТОМ редакторе (работает и слева, и справа в сплите)
-        QString edPath = this->currentFilePath.isEmpty() ? this->objectName() : this->currentFilePath;
-        if (edPath.isEmpty() && this->parentWidget()) {
-            edPath = this->parentWidget()->objectName();
-        }
-
-        // ШАГ 1: Поиск ошибки под курсором мыши в персональном кэше ЭТОГО файла
-        const QList<Neuro_programm::LspErrorData> fileErrors = Neuro_programm::getCachedErrorsForFile(edPath);
-        for (const auto& error : fileErrors)
-        {
-            // Проверяем строку и вхождение курсора в диапазон ошибки
-            if (error.line == mouseLine && mouseChar >= error.startChar && mouseChar <= qMax(error.startChar + 1, error.endChar))
-            {
-                bool isErr = error.isError;
-                QString badgeBg = isErr ? "#FFEBE9" : "#FFF8C5";
-                QString badgeColor = isErr ? "#CF222E" : "#9A6700";
-                QString badgeText = isErr ? "Error" : "Warning";
-                QString codeTag = error.code.isEmpty() ? "" :
-                                      QString("&nbsp;&nbsp;<span style='color: #57609A; font-family: monospace; font-size: 11px;'>[%1]</span>").arg(error.code);
-
-                QString htmlTooltip = QString(
-                                          "<div style='background-color: #FFFFFF; color: #1F2328; border: 1px solid #D0D7DE; "
-                                          "border-radius: 4px; padding: 6px 10px; font-family: sans-serif; font-size: 12px;'>"
-                                          "<div style='margin-bottom: 4px;'>"
-                                          "<span style='background-color: %1; color: %2; font-size: 10px; font-weight: bold; padding: 1px 5px; border-radius: 3px;'>%3</span>%4"
-                                          "</div>"
-                                          "<div style='color: #24292F; line-height: 135%; margin-top: 3px;'>%5</div>"
-                                          "</div>"
-                                          ).arg(badgeBg, badgeColor, badgeText, codeTag, error.message.toHtmlEscaped());
-
-                QRect targetRect = this->cursorRect(cursor);
-                targetRect.adjust(-4, -4, 4, 4);
-                QToolTip::showText(helpEvent->globalPos(), htmlTooltip, this->viewport(), targetRect);
-                event->accept();
-                return true;
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // ШАГ 2: ХОВЕР-ЗАПРОС СВЕДЕНИЙ О МЕТОДЕ / ТИПЕ
-        // ---------------------------------------------------------------------
-        if (Neuro_programm::self && !edPath.isEmpty())
-        {
-            qint64 lastHoverTime = this->property("lastHoverSentTime").toLongLong();
-            qint64 currentTime = QDateTime::currentMSecsSinceEpoch();
-            if (currentTime - lastHoverTime < 500) {
-                event->accept();
-                return true;
-            }
-            this->setProperty("lastHoverSentTime", currentTime);
-            this->setProperty("lastTooltipGlobalPos", helpEvent->globalPos());
-
-            QJsonObject params;
-            QJsonObject textDocument;
-            QString cleanPath = QDir::fromNativeSeparators(edPath);
-            textDocument["uri"] = QUrl::fromLocalFile(cleanPath).toString();
-            params["textDocument"] = textDocument;
-
-            QTextCursor wordCursor = cursor;
-            wordCursor.select(QTextCursor::WordUnderCursor);
-            QJsonObject position;
-            position["line"] = mouseLine;
-
-            int safeWordChar = wordCursor.selectionStart() - wordCursor.block().position();
-            if (safeWordChar < 0) safeWordChar = mouseChar;
-            position["character"] = safeWordChar;
-            params["position"] = position;
-
-            Neuro_programm::self->sendLspRequest("textDocument/hover", params, 888);
-            event->accept();
-            return true;
-        }
+        event->accept();
+        return true;
     }
 
     return QPlainTextEdit::event(event);
+}
+
+// =============================================================================
+// КАРТОЧКА-ПОДСКАЗКА: определение элемента под курсором и запуск таймера.
+// =============================================================================
+void CodeEditor::scheduleHoverForPosition(const QPoint &viewportPos)
+{
+    if (!m_hoverTimer || !viewport()) return;
+
+    // Пока открыт поп-ап автодополнения, подсказки не мешают.
+    if (m_popupWindow && m_popupWindow->isVisible()) { cancelHover(); return; }
+
+    // Если карточка открыта и мышь уже над ней — пусть живёт.
+    if (!m_hoverWindow.isNull() && m_hoverWindow->isVisible()
+        && m_hoverWindow->frameGeometry().contains(QCursor::pos())) {
+        m_hoverCloseTimer->stop();
+        return;
+    }
+
+    QTextCursor cur = cursorForPosition(viewportPos);
+    if (cur.isNull() || !cur.block().isValid()) { cancelHover(); return; }
+
+    const int line = cur.blockNumber();
+    const int ch = cur.positionInBlock();
+
+    // --- 1. Диагностика под курсором (приоритет: ошибка/предупреждение) -----
+    const QString edPath = this->currentFilePath.isEmpty() ? this->objectName() : this->currentFilePath;
+    bool overDiag = false;
+    if (Neuro_programm::self && !edPath.isEmpty()) {
+        const QList<Neuro_programm::LspErrorData> errors = Neuro_programm::getCachedErrorsForFile(edPath);
+        for (const auto &err : errors) {
+            const int endCh = qMax(err.endChar, err.startChar + 1);
+            if (err.line == line && ch >= err.startChar && ch <= endCh) { overDiag = true; break; }
+        }
+    }
+
+    // --- 2. Ключ «элемента»: слово под курсором (для дедупликации) ----------
+    QTextCursor wordCur = cur;
+    wordCur.select(QTextCursor::WordUnderCursor);
+    const QString word = wordCur.selectedText().trimmed();
+    int anchorLine = wordCur.blockNumber();
+    int anchorChar = wordCur.selectionStart() - wordCur.block().position();
+    if (anchorChar < 0) anchorChar = ch;
+
+    // Слово должно быть осмысленным; иначе карточка не нужна вообще.
+    static const QRegularExpression identRx(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*$"));
+    const bool validWord = identRx.match(word).hasMatch() && word.size() >= 2;
+
+    if (!validWord && !overDiag) { cancelHover(); return; }
+
+    // Мышь всё ещё над тем же элементом — таймер не перезапускаем и карточку
+    // не закрываем (иначе она мигала бы при микродвижениях внутри слова).
+    if (m_hoverTimer->isActive() && m_hoverLine == anchorLine && m_hoverChar == anchorChar
+        && m_hoverWord == word && m_hoverErrored == overDiag) {
+        return;
+    }
+
+    // Элемент сменился: старую карточку гасим, новый таймер запускаем.
+    if (m_hoverTimer->isActive()) m_hoverTimer->stop();
+    if (!m_hoverWindow.isNull() && m_hoverWindow->isVisible()) closeHoverWindow();
+    m_hoverCloseTimer->stop();
+
+    m_hoverLine = anchorLine;
+    m_hoverChar = anchorChar;
+    m_hoverWord = word;
+    m_hoverErrored = overDiag;
+    m_hoverPath = edPath;
+    m_hoverAnchor = cur;
+
+    // Если карточка уже открыта именно для этого элемента — продлеваем её
+    // (не мигаем), иначе запускаем выдержку.
+    if (m_hoverWindow.isNull() || !m_hoverWindow->isVisible()) m_hoverTimer->start();
+}
+
+// Срабатывание выдержки: элемент подтверждён, формируем карточку.
+void CodeEditor::triggerHoverQuery()
+{
+    if (m_hoverWindow && m_hoverWindow->isVisible()) return; // уже открыта
+
+    // Запрос «опережаем»: сначала локальная часть (диагностика/AST), затем
+    // асинхронный hover из pylsp (он уточняет сигнатуру/докстринг).
+    requestLocalHover();
+}
+
+// Полная отмена: останавливаем таймеры и закрываем карточку.
+void CodeEditor::cancelHover()
+{
+    if (m_hoverTimer && m_hoverTimer->isActive()) m_hoverTimer->stop();
+    if (m_hoverCloseTimer && m_hoverCloseTimer->isActive()) m_hoverCloseTimer->stop();
+    if (!m_hoverWindow.isNull()) closeHoverWindow();
+    m_hoverLine = m_hoverChar = -1;
+    m_hoverWord.clear();
+    m_hoverErrored = false;
 }
 
 void CodeEditor::registerCompletionWidgets(QWidget* popup, QListWidget* list)
@@ -3256,6 +3510,39 @@ bool CodeEditor::eventFilter(QObject *obj, QEvent *event)
             }
         }
     }
+    // =========================================================================
+    // ЧАСТЬ 1.5: КАРТОЧКА-ПОДСКАЗКА ПРИ НАВЕДЕНИИ (viewport редактора)
+    // =========================================================================
+    if (obj == this->viewport())
+    {
+        switch (event->type())
+        {
+        case QEvent::MouseMove: {
+            QMouseEvent *me = static_cast<QMouseEvent*>(event);
+            // Двигаемся с зажатой кнопкой (выделение текста) — подсказки не нужны.
+            if (!(me->buttons() & Qt::LeftButton)) {
+                scheduleHoverForPosition(me->position().toPoint());
+            } else {
+                cancelHover();
+            }
+            break;
+        }
+        case QEvent::Leave:
+            // Курсор покинул текст: если он не на самой карточке — гасим всё.
+            if (m_hoverTimer && m_hoverTimer->isActive()) m_hoverTimer->stop();
+            if (m_hoverWindow.isNull() || !m_hoverWindow->frameGeometry().contains(QCursor::pos())) {
+                cancelHover();
+            }
+            break;
+        case QEvent::Wheel:
+            // Прокрутка колесом: элемент под курсором меняется — карточку убираем.
+            cancelHover();
+            break;
+        default:
+            break;
+        }
+    }
+
     // =========================================================================
     // ЧАСТЬ 2: ПРОКРУТКА КОЛЕСИКОМ И ЛОГИКА ИНТЕРАКТИВНОЙ МИНИКАРТЫ
     // =========================================================================
@@ -3764,17 +4051,11 @@ void CodeEditor::processSubmittedPrompt(const QString &promptText)
     if (promptText.isEmpty()) return;
 
     if (Neuro_programm::self) {
-        int insertPosition = this->textCursor().position();
-        QString fullCode = this->toPlainText();
-
-        qInfo() << ">>> [AI NETWORK]: Отправляю промпт чата в Ollama мост...";
-
-        // Асинхронно перенаправляем управление в главное окно Студии
-        QMetaObject::invokeMethod(Neuro_programm::self, "aiCodeGenerationRequested",
+        qInfo() << ">>> [AI COPILOT] Промпт отправлен в контроллер ИИ...";
+        // Тот же единственный путь, что и у Ctrl+J (см. Neuro_programm::onPromptSubmitted).
+        QMetaObject::invokeMethod(Neuro_programm::self, "onPromptSubmitted",
                                   Qt::QueuedConnection,
-                                  Q_ARG(int, insertPosition),
-                                  Q_ARG(QString, promptText),
-                                  Q_ARG(QString, fullCode)
+                                  Q_ARG(QString, promptText)
                                   );
     }
 }
@@ -4133,6 +4414,20 @@ void CodeEditor::updateOverlayPosition()
     int rightEdge = this->width() - minimapWidth - scrollbarWidth - marginRight;
     int targetX = qMax(8, rightEdge - m_errorOverlay->width());
 
+    // Редактор ещё ни разу не раскладывался (панель сплита создана скрытой):
+    // при width()==0 плашка встала бы «в край» и обрезалась. Пересчитаем
+    // позицию после фактического показа/раскладки.
+    if (this->width() <= 0) {
+        if (!this->property("overlayReposScheduled").toBool()) {
+            this->setProperty("overlayReposScheduled", true);
+            QTimer::singleShot(0, this, [this]() {
+                this->setProperty("overlayReposScheduled", false);
+                this->updateOverlayPosition();
+            });
+        }
+        return;
+    }
+
     // 4. Устанавливаем координаты и поднимаем поверх текста
     m_errorOverlay->move(targetX, topMargin);
     m_errorOverlay->raise();
@@ -4148,6 +4443,11 @@ void CodeEditor::updateOverlayPosition()
 void CodeEditor::scrollContentsBy(int dx, int dy)
 {
     QPlainTextEdit::scrollContentsBy(dx, dy);
+
+    // Подсказка привязана к конкретному элементу на экране: после прокрутки
+    // его координаты меняются, и карточка «висела» бы не там — закрываем.
+    if (m_hoverTimer && m_hoverTimer->isActive()) m_hoverTimer->stop();
+    if (!m_hoverWindow.isNull()) closeHoverWindow();
 
     // Плашка не зависит от прокрутки, но остаётся поверх текста
     if (m_errorOverlay && m_errorOverlay->isVisible()) {
@@ -4360,99 +4660,6 @@ void CodeEditor::applyAllQuickFixes()
     }
 }
 
-void CodeEditor::feedLspData(const QByteArray &data)
-{
-    // Дописываем новые данные в локальный буфер редактора
-    m_lspBuffer.append(data);
-
-    // Запускаем штатный парсинг пакетов JSON-RPC
-    while (true)
-    {
-        int contentLengthIndex = m_lspBuffer.indexOf("Content-Length:");
-        if (contentLengthIndex == -1) break;
-
-        int jsonStartIndex = m_lspBuffer.indexOf("\r\n\r\n", contentLengthIndex);
-        int headerDelimiterLength = 4;
-        if (jsonStartIndex == -1) {
-            jsonStartIndex = m_lspBuffer.indexOf("\n\n", contentLengthIndex);
-            headerDelimiterLength = 2;
-        }
-        if (jsonStartIndex == -1) break;
-
-        int headerLengthOffset = contentLengthIndex + 15;
-        QByteArray lengthString = m_lspBuffer.mid(headerLengthOffset, jsonStartIndex - headerLengthOffset).trimmed();
-        int expectedJsonLength = lengthString.toInt();
-
-        int totalPacketLength = jsonStartIndex + headerDelimiterLength + expectedJsonLength;
-        if (m_lspBuffer.size() < totalPacketLength) {
-            break; // Ждем долетания остатка пакета
-        }
-
-        int pureJsonStart = jsonStartIndex + headerDelimiterLength;
-        QByteArray cleanJsonData = m_lspBuffer.mid(pureJsonStart, expectedJsonLength);
-        m_lspBuffer.remove(0, totalPacketLength);
-
-        // Разбор пакета (поток или прямой вызов)
-        QJsonParseError parseError;
-        QJsonDocument doc = QJsonDocument::fromJson(cleanJsonData, &parseError);
-        if (parseError.error != QJsonParseError::NoError || doc.isNull()) {
-            continue;
-        }
-
-        QJsonObject root = doc.object();
-        QString method = root.value("method").toString();
-
-        // СЦЕНАРИЙ: Пакет диагностики от Pylsp
-        if (method == "textDocument/publishDiagnostics")
-        {
-            QJsonObject params = root.value("params").toObject();
-            QJsonArray diagnostics = params.value("diagnostics").toArray();
-            QList<QTextEdit::ExtraSelection> newSelections;
-
-            for (int i = 0; i < diagnostics.size(); ++i) {
-                QJsonObject diagObj = diagnostics[i].toObject();
-                QJsonObject range = diagObj.value("range").toObject();
-                QJsonObject start = range.value("start").toObject();
-                QJsonObject end = range.value("end").toObject();
-
-                int startLine = start.value("line").toInt();
-                int startChar = start.value("character").toInt();
-                int endChar = end.value("character").toInt();
-                int severity = diagObj.value("severity").toInt(1);
-                QString message = diagObj.value("message").toString();
-
-                QTextBlock block = this->document()->findBlockByLineNumber(startLine);
-                if (block.isValid()) {
-                    int docTotalChars = this->document()->characterCount();
-                    int startPos = block.position() + startChar;
-                    int endPos = block.position() + endChar;
-
-                    if (startPos < 0) startPos = 0;
-                    if (endPos >= docTotalChars) endPos = docTotalChars - 1;
-                    if (startPos > endPos) std::swap(startPos, endPos);
-
-                    if (startPos >= 0 && endPos <= docTotalChars && startPos <= endPos) {
-                        QTextEdit::ExtraSelection selection;
-                        selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-                        selection.format.setUnderlineColor(severity == 1 ? Qt::red : QColor(255, 165, 0));
-                        selection.format.setToolTip(message); // ВАЖНО для всплывающих карточек
-
-                        QTextCursor cursor(this->document());
-                        cursor.setPosition(startPos);
-                        cursor.setPosition(endPos, QTextCursor::KeepAnchor);
-                        selection.cursor = cursor;
-                        newSelections.append(selection);
-                    }
-                }
-            }
-
-            // Применяем маркеры в GUI-потоке
-            QMetaObject::invokeMethod(this, [this, newSelections]() {
-                this->applySelectionsFromLsp(newSelections);
-            }, Qt::QueuedConnection);
-        }
-    }
-}
 
 void CodeEditor::setAllLspDiagnostics(const QJsonArray &diagnosticsArray)
 {
@@ -4499,7 +4706,6 @@ void CodeEditor::setAllLspDiagnostics(const QJsonArray &diagnosticsArray)
             QTextEdit::ExtraSelection sel;
             sel.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
             sel.format.setUnderlineColor(severity == 1 ? Qt::red : QColor(255, 165, 0));
-            sel.format.setToolTip(message);
 
             QTextCursor cursor(this->document());
             cursor.setPosition(startPos);

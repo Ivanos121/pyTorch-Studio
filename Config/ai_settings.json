@@ -1,0 +1,125 @@
+{
+    "activeAgentId": "opencode-routerai",
+    "activeProvider": "local",
+    "agentMode": "plan",
+    "agents": [
+        {
+            "baseUrl": "",
+            "contextTokens": 200000,
+            "defaultModel": "routerai/deepseek/deepseek-v4.1-flash-1017",
+            "enabled": true,
+            "id": "opencode-routerai",
+            "kind": "opencode",
+            "label": "OpenCode (RouterAI)",
+            "lastUsedModel": "routerai/deepseek/deepseek-v4.1-flash-1017",
+            "models": [
+                "routerai/deepseek/deepseek-v4.1-flash-1017"
+            ]
+        },
+        {
+            "baseUrl": "http://127.0.0.1:11434",
+            "contextTokens": 131072,
+            "defaultModel": "qwen-chat-7b:latest",
+            "enabled": true,
+            "id": "ollama-local",
+            "kind": "ollama",
+            "label": "Ollama (Локально)",
+            "lastUsedModel": "",
+            "models": [
+                "qwen-chat-7b:latest",
+                "qwen-code-3b:latest"
+            ]
+        },
+        {
+            "baseUrl": "https://api.openrouter.ai/v1",
+            "contextTokens": 131072,
+            "defaultModel": "qwen/qwen-2.5-coder-32b-instruct",
+            "enabled": true,
+            "id": "openai-compatible",
+            "kind": "openai-compatible",
+            "label": "Внешний API",
+            "lastUsedModel": "",
+            "models": [
+                "qwen/qwen-2.5-coder-32b-instruct"
+            ]
+        }
+    ],
+    "commands": [
+        {
+            "name": "Найти баги",
+            "prompt": "Проанализируй код из {file_name} на баги и утечки памяти PyTorch. Ошибки: {jedi_errors}\n\n{code}"
+        },
+        {
+            "name": "Документировать",
+            "prompt": "Напиши docstring-документацию для {file_name}.\n\n{code}"
+        },
+        {
+            "name": "Оптимизировать",
+            "prompt": "Оптимизируй производительность кода в {file_name}, сохранив поведение.\n\n{code}"
+        },
+        {
+            "name": "Проверить тензоры",
+            "prompt": "Проверь корректность форм тензоров и переноса на устройство (CPU/GPU) в {file_name}.\n\n{code}"
+        }
+    ],
+    "context": {
+        "attachSelection": true,
+        "autoApproveWrites": false,
+        "autoScroll": true,
+        "copyAssistantReplies": true,
+        "maxFileLines": 500,
+        "maxTokens": 35768,
+        "readLog": false,
+        "sendDiagnostics": true,
+        "sendOnEnter": true
+    },
+    "generation": {
+        "localTimeout": 60,
+        "remoteTimeout": 15,
+        "stream": true,
+        "systemPrompt": "Ты — встроенный ИИ-ассистент в PyTorch Studio. Отвечай кратко, пиши чистый Python-код с type hints, учитывай работу с тензорами и GPU/STM32.",
+        "temperature": 0.2
+    },
+    "local": {
+        "baseUrl": "http://localhost:11434/v1",
+        "contextTokens": 32768,
+        "enabled": [
+            "qwen2.5-coder:7b",
+            "llama3.1:8b"
+        ],
+        "models": [
+            "qwen2.5-coder:7b",
+            "llama3.1:8b",
+            "nomic-embed-text"
+        ],
+        "name": "Ollama (Локально)",
+        "type": "local"
+    },
+    "recentSessions": {
+        "opencode-routerai": [
+            "ses_d3d2c553bffeY9Y421PxeLgPEp",
+            "ses_d3d2c554affej97bNoEwb4Af7d",
+            "ses_d3d575b8cffeedaNp62n2aPxqv",
+            "ses_d3d57d780ffeg8Q4nsldzlJ704",
+            "ses_d3d691594ffeZfpDnVTPt5iCPV",
+            "ses_d3d6d2850ffeWAykRgNLZe51mH",
+            "ses_d3d6e9398ffeE5cWzvHFfV9LBl",
+            "ses_d3d7580b7ffevZtToj2Jc618iJ",
+            "ses_d3d7fc0e1ffeaUOnVwyG5OkJpz",
+            "ses_d3d958295ffetKAcxQES3e7u6A"
+        ]
+    },
+    "remote": {
+        "baseUrl": "https://api.openrouter.ai/v1",
+        "contextTokens": 131072,
+        "enabled": [
+            "qwen/qwen-2.5-coder-32b-instruct"
+        ],
+        "models": [
+            "qwen/qwen-2.5-coder-32b-instruct"
+        ],
+        "name": "Внешний API (OpenAI-совместимый)",
+        "type": "remote"
+    },
+    "version": 2
+}

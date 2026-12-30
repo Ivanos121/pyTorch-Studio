@@ -171,6 +171,17 @@ add_executable(pytorch-studio ${PROJECT_SOURCES}
     src/rtspvideoinferenceworker.h src/rtspvideoinferenceworker.cpp
     src/thermalmonitorbuilder.h src/thermalmonitorbuilder.cpp
     src/speedpanel.h src/speedpanel.cpp
+    src/aichatsplitpanel.h src/aichatsplitpanel.cpp
+    src/aichatwidget.h src/aichatwidget.cpp
+    src/aisettings.h src/aisettings.cpp
+    src/aisettingsdialog.h src/aisettingsdialog.cpp
+    src/acptransport.h src/acptransport.cpp
+    src/ollamatransport.h src/ollamatransport.cpp
+    src/openaitransport.h src/openaitransport.cpp
+    src/aiconnectingpage.h src/aiconnectingpage.cpp
+    src/aisessionspage.h src/aisessionspage.cpp
+    src/aipermissiondialog.h src/aipermissiondialog.cpp
+    src/aichatcontroller.h src/aichatcontroller.cpp
     src/all_spisok_progects_panel.h src/all_spisok_progects_panel.cpp
     src/statuscomboboxdelegate.h src/statuscomboboxdelegate.cpp
     src/projectindicatorsproxymodel.h src/projectindicatorsproxymodel.cpp
@@ -227,6 +238,8 @@ target_compile_definitions(pytorch-studio PRIVATE
     APP_VERSION_MAJOR=1
     APP_VERSION_MINOR=0
     APP_VERSION_PATCH=0
+    # Каталог со вспомогательными python-скриптами (fetch_docs.py и др.).
+    PROJECT_SCRIPTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/scripts"
 )
 
 # =========================================================================

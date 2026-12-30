@@ -20,7 +20,6 @@ public:
     void switchMode(const QString &mode);
     void sendChatCommand(const QString &prompt, const QString &context);
     void requestAutocomplete(const QString &prefix, const QString &suffix);
-    void requestChatGeneration(const QString &prompt, const QString &context);
     void abortChatGeneration();
 
     // Управление загрузкой/выгрузкой локальных моделей Ollama в памяти
