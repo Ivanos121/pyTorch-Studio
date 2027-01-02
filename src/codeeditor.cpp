@@ -1,8 +1,11 @@
 // codeeditor.cpp
 #include "codeeditor.h"
+#include "celljsonview.h"
+#include <algorithm>
 #include <QJsonDocument>
 #include <QTextBlock>
 #include "neuro_programm.h"
+#include "lspdiagnosticselections.h"
 #include "stickyscrollarea.h"
 #include "qhtmldelegate.h"
 #include "aipromptwidget.h"
@@ -26,6 +29,7 @@
 #include <QComboBox>
 #include <QStackedWidget>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QTextBlock>
 #include <QSettings>
@@ -34,6 +38,11 @@
 #include "breezeflatstyle.h"
 #include "ui_neuro_programm.h"
 #include <QScrollBar>
+#include <QtMath>
+#include <QAbstractTextDocumentLayout>
+#include "embeddedheight.h"
+#include "wheeldispatch.h"
+#include <QPolygonF>
 #include <QStatusBar>
 #include <QDateTime>
 #include <QFuture>
@@ -235,7 +244,131 @@ void PythonHighlighter::loadThemeSettings()
     rehighlight();
 }
 
+
+// ---------------------------------------------------------------------------
+// JsonSyntaxHighlighter
+//
+// Почему отдельный класс, а не «режим» внутри PythonHighlighter: у
+// QSyntaxHighlighter уже наложенные форматы хранятся в частной структуре
+// текущего объекта, и после переключения режима внутри одного объекта часть
+// диапазонов теряется (живой замер: раскрашивался только один блок, остальные
+// оставались чёрными). Два независимых объекта на одних и тех же цветах ведут
+// себя предсказуемо; активен всегда ровно один (CodeEditor::setLanguage).
+// ---------------------------------------------------------------------------
+JsonSyntaxHighlighter::JsonSyntaxHighlighter(QTextDocument *parent)
+    : QSyntaxHighlighter(parent)
+{
+    loadThemeSettings();
+}
+
+void JsonSyntaxHighlighter::loadThemeSettings()
+{
+    QSettings settings("PyTorchStudio", "EditorSettings");
+    const QColor keyCol(settings.value("Theme/KeywordColor", "#1b6ac7").toString());
+    const QColor constCol(settings.value("Theme/ConstantColor", "#0057ae").toString());
+    const QColor numCol(settings.value("Theme/NumberColor", "#b56c00").toString());
+    const QColor strCol(settings.value("Theme/StringColor", "#047a15").toString());
+    const QColor commCol(settings.value("Theme/CommentColor", "#898f94").toString());
+
+    // Ключи объекта — как ключевые слова Python (жирные, синие).
+    m_keyFormat.setForeground(keyCol);
+    m_keyFormat.setFontWeight(QFont::Bold);
+    // true / false / null — как константы.
+    m_literalFormat.setForeground(constCol);
+    m_literalFormat.setFontWeight(QFont::Bold);
+    m_numberFormat.setForeground(numCol);
+    m_stringFormat.setForeground(strCol);
+    // Скобки/запятые/двоеточия — приглушённо, чтобы не отвлекали от значений.
+    m_punctFormat.setForeground(commCol);
+
+    rehighlight();
+}
+
+// ---------------------------------------------------------------------------
+// Подсветка разметки JSON — «показать текст в разметке json как есть».
+//
+// Текст ячейки НЕ переформатируется: красим токены в текущих строках.
+// Порядок обхода важен: сначала строки (внутри них встречаются : , { цифры —
+// их перекрашивать нельзя), затем ключи, литералы, числа и пунктуация.
+// ---------------------------------------------------------------------------
+void JsonSyntaxHighlighter::highlightBlock(const QString &text)
+{
+    const int blockLength = text.length();
+    if (blockLength <= 0)
+        return;
+
+    auto apply = [this, blockLength](int start, int len, const QTextCharFormat &fmt) {
+        if (start < 0 || len <= 0 || start + len > blockLength)
+            return;
+        setFormat(start, len, fmt);
+    };
+
+    // 1. Строки. Запоминаем их диапазоны, чтобы не красить поверх.
+    static const QRegularExpression stringRe(
+        QStringLiteral("\"(?:[^\"\\\\]|\\\\.)*\""));
+    QVector<QPair<int, int>> strings;
+    auto it = stringRe.globalMatch(text);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        apply(m.capturedStart(), m.capturedLength(), m_stringFormat);
+        strings.append({m.capturedStart(), m.capturedStart() + m.capturedLength()});
+    }
+
+    auto insideString = [&strings](int pos) {
+        for (const auto &range : strings) {
+            if (pos >= range.first && pos < range.second)
+                return true;
+        }
+        return false;
+    };
+
+    // 2. Ключи: строка, за которой идёт двоеточие. Красим сам литерал —
+    //    двоеточие остаётся пунктуацией.
+    static const QRegularExpression keyRe(
+        QStringLiteral("\"(?:[^\"\\\\]|\\\\.)*\"\\s*:"));
+    auto keyIt = keyRe.globalMatch(text);
+    while (keyIt.hasNext()) {
+        const QRegularExpressionMatch m = keyIt.next();
+        const QString matched = m.captured(0);
+        const int colon = matched.indexOf(QLatin1Char(':'));
+        apply(m.capturedStart(), colon >= 0 ? colon : m.capturedLength(), m_keyFormat);
+    }
+
+    // 3. Литералы true / false / null.
+    static const QRegularExpression literalRe(
+        QStringLiteral("\\b(true|false|null)\\b"));
+    auto litIt = literalRe.globalMatch(text);
+    while (litIt.hasNext()) {
+        const QRegularExpressionMatch m = litIt.next();
+        if (insideString(m.capturedStart()))
+            continue;
+        apply(m.capturedStart(), m.capturedLength(), m_literalFormat);
+    }
+
+    // 4. Числа (целые, дробные, с экспонентой).
+    static const QRegularExpression numberRe(
+        QStringLiteral("-?\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b"));
+    auto numIt = numberRe.globalMatch(text);
+    while (numIt.hasNext()) {
+        const QRegularExpressionMatch m = numIt.next();
+        if (insideString(m.capturedStart()))
+            continue;
+        apply(m.capturedStart(), m.capturedLength(), m_numberFormat);
+    }
+
+    // 5. Пунктуация { } [ ] , :
+    static const QRegularExpression punctRe(QStringLiteral("[\\{\\}\\[\\],:]"));
+    auto puncIt = punctRe.globalMatch(text);
+    while (puncIt.hasNext()) {
+        const QRegularExpressionMatch m = puncIt.next();
+        if (insideString(m.capturedStart()))
+            continue;
+        apply(m.capturedStart(), 1, m_punctFormat);
+    }
+}
+
 CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
+
 {
     // =========================================================================
     // ЖЕСТКАЯ РЕГИСТРАЦИЯ ТИПОВ ДЛЯ МЕЖПОТОКОВОГО СИГНАЛА И INVOKE_METHOD
@@ -302,6 +435,18 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
 
     connect(this, &CodeEditor::blockCountChanged, this, &CodeEditor::updateLineNumberAreaWidth); //
     connect(this, &CodeEditor::updateRequest, this, &CodeEditor::updateLineNumberArea); //
+
+    // Embedded-режим: высота должна следовать за содержимым. Подписываемся на
+    // изменения документа напрямую (не на blockCountChanged — перенос строки
+    // внутри блока тоже меняет высоту). Подключение БЕЗУСЛОВНО, потому что
+    // CodeEditor загружается раньше, чем NotebookWidget включает embedded-режим;
+    // в обычном режиме лямбда выходит по флагу за одну проверку.
+    if (this->document()) {
+        connect(this->document(), &QTextDocument::contentsChanged, this, [this]() {
+            if (m_embeddedMode)
+                updateEmbeddedHeight();
+        });
+    }
     connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this]() {
                 // Вызываем подсветку строки (она сама внутри соберет и обновит extraSelections)
                 this->highlightCurrentLine();
@@ -330,6 +475,10 @@ CodeEditor::CodeEditor(QWidget *parent) : QPlainTextEdit(parent)
 
     // Создаем объект подсветки синтаксиса, передавая ему указатель на документ
     m_highlighter = new PythonHighlighter(this->document()); //
+    // Хайлайтер Json создаётся сразу, но к документу не подключён (document()
+    // == nullptr) до первого setLanguage(Language::Json): у кодовой ячейки и
+    // файлов .py работает только PythonHighlighter, как и раньше.
+    m_jsonHighlighter = new JsonSyntaxHighlighter(nullptr);
 
     // Вставить в конструктор вашего текстового редактора CodeEditor:
     this->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -644,6 +793,14 @@ int CodeEditor::lineNumberAreaWidth()
     }
     digits = qBound(kReservedDigits, actualDigits, 6);
 
+    // Embedded-режим (ячейка блокнота): жёлоб не должен «отъедать» ширину у
+    // коротких ячеек. Резервируем ровно 3 цифры (1..999) — этого хватает
+    // любому разумному фрагменту кода. Обычный режим ниже не меняется.
+    if (m_embeddedMode) {
+        return 10 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * 3
+               + kFoldZoneWidth;
+    }
+
     // Ширина для цифр: 10 px слева + цифры. Справа запас до края зоны фолдинга
     // задаётся отдельно в lineNumberAreaPaintEvent() (см. kNumRightGap).
     int space = 10 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits;
@@ -894,11 +1051,21 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent *event)
                     painter.save();
                     painter.setRenderHint(QPainter::Antialiasing, true);
 
-                    painter.setBrush(QColor(239, 83, 80)); // Красим кружок в сочный алый цвет
-                painter.setPen(Qt::NoPen);
+                    // Точка останова — ТЁМНЫЙ ТРЕУГОЛЬНИК остриём вправо, как
+                    // в отладчиках. Красный кружок сливался с маркером
+                    // предупреждения и читался как «ошибка», хотя это
+                    // нормальное рабочее состояние.
+                    painter.setBrush(this->palette().color(QPalette::Text));
+                    painter.setPen(Qt::NoPen);
 
-                    // Рисуем кружок по центру полосы (X = 14)
-                    painter.drawEllipse(QPoint(14, centerY), 7, 7);
+                    // Тот же центр и габариты, что у прежнего кружка (X = 14,
+                    // радиус 7): номера строк не сдвигаются.
+                    QPainterPath arrow;
+                    arrow.moveTo(7.5, centerY - 6.0);
+                    arrow.lineTo(7.5, centerY + 6.0);
+                    arrow.lineTo(18.0, centerY);
+                    arrow.closeSubpath();
+                    painter.drawPath(arrow);
                     painter.restore();
             }
 
@@ -956,6 +1123,70 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent *event)
                     painter.drawRect(markerX, top, markerWidth, fontMetrics().height());
                     painter.restore();
             }
+
+                // =================================================================
+                // EMBEDDED-РЕЖИМ: ИКОНКИ ЗАПУСКА / РЕЗУЛЬТАТА ТЕСТОВ В ГУТТЕРЕ.
+                // "▶" у def-строки (запускаемая ячейка/функция), "✔/✖" у тестов.
+                // Рисуем только когда m_embeddedMode — для .py-вкладок ничего
+                // не меняется (пустая карта и флаг false).
+                // =================================================================
+                if (m_embeddedMode && !m_gutterMarks.isEmpty()) {
+                    const GutterMark mark = m_gutterMarks.value(currentLine, GutterMark::None);
+                    if (mark != GutterMark::None) {
+                        painter.save();
+                        painter.setRenderHint(QPainter::Antialiasing, true);
+
+                        // Позиция: в зоне фолдинга по центру (квадрат фолдинга
+                        // тоже занимает центр этой зоны; иконка рисуется ПОВЕРХ
+                        // только если фолдинг-квадрата нет — иначе сдвигаем влево).
+                        const int iconCx = lineNumberArea->width() - kFoldZoneWidth / 2;
+                        const int iconCy = centerY;
+                        const int r = 6;
+                        const QColor green(0x2e, 0xa0, 0x43);
+                        const QColor red(0xc0, 0x39, 0x2b);
+                        const QColor blue(0x00, 0x66, 0xcc);
+
+                        if (mark == GutterMark::Runnable) {
+                            // Маленький синий треугольник «▶».
+                            painter.setPen(Qt::NoPen);
+                            painter.setBrush(blue);
+                            QPolygonF tri;
+                            tri << QPointF(iconCx - 3, iconCy - 4)
+                                << QPointF(iconCx - 3, iconCy + 4)
+                                << QPointF(iconCx + 4, iconCy);
+                            painter.drawPolygon(tri);
+                        } else {
+                            // Stale рисуем тем же значком, но приглушённым:
+                            // форма остаётся узнаваемой, а прозрачность прямо
+                            // говорит «это результат ДО правки».
+                            const bool stale = (mark == GutterMark::Stale);
+                            const QColor fill =
+                                (mark == GutterMark::TestPassed) ? green : red;
+                            QColor faded = fill;
+                            faded.setAlpha(stale ? 90 : 255);
+                            painter.setPen(Qt::NoPen);
+                            painter.setBrush(faded);
+                            painter.drawEllipse(QPoint(iconCx, iconCy), r, r);
+                            // Внутри — белый «галочка» / «крест».
+                            QColor ink = Qt::white;
+                            if (stale)
+                                ink.setAlpha(140);
+                            painter.setPen(QPen(ink, 1.8, Qt::SolidLine, Qt::RoundCap));
+                            if (mark == GutterMark::TestPassed) {
+                                painter.drawLine(iconCx - 3, iconCy,
+                                                 iconCx - 1, iconCy + 2);
+                                painter.drawLine(iconCx - 1, iconCy + 2,
+                                                 iconCx + 3, iconCy - 3);
+                            } else {
+                                painter.drawLine(iconCx - 3, iconCy - 3,
+                                                 iconCx + 3, iconCy + 3);
+                                painter.drawLine(iconCx - 3, iconCy + 3,
+                                                 iconCx + 3, iconCy - 3);
+                            }
+                        }
+                        painter.restore();
+                    }
+                }
         }
 
         block = block.next();
@@ -1055,6 +1286,16 @@ void CodeEditor::keyPressEvent(QKeyEvent *e)
             e->accept();
             return;
         }
+    }
+
+    // Заблокированный редактор (замок ячейки закрыт) не перехватывает ввод:
+    // ниже живут автодополнение по точке и фильтрация попапа, и каждый такой
+    // перехват работает СВОИМ путём — мимо штатной проверки readOnly у
+    // базового класса. Именно так текст правился при закрытом замке.
+    // Отдаём событие базовому обработчику: он честно ничего не вставит.
+    if (isReadOnly()) {
+        QPlainTextEdit::keyPressEvent(e);
+        return;
     }
 
     QString textToInsert = e->text();
@@ -2207,6 +2448,15 @@ void CodeEditor::paintEvent(QPaintEvent *e)
         // Заставка или заглушка при пустом документе
     }
 
+    // Первый показ — единственный надёжный момент, когда документ уже
+    // разложен: до него QSyntaxHighlighter мог никогда не вычислить форматы
+    // (вкладка была скрыта в момент загрузки), и файл оставался серым.
+    // Делаем это ДО базовой отрисовки, чтобы цвета попали в этот же кадр.
+    if (!m_firstPaintDone && !m_embeddedMode) {
+        m_firstPaintDone = true;
+        this->refreshHighlighting();
+    }
+
     // 1. СТАНДАРТНАЯ ОТРИСОВКА ТЕКСТА QT
     QPlainTextEdit::paintEvent(e);
 
@@ -2691,11 +2941,26 @@ void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &
         lineNumberArea->update();
     }
 
+    // =========================================================================
+    // ИЗОЛЯЦИЯ СТАТИЧЕСКИХ КЭШЕЙ В EMBEDDED-РЕЖИМЕ.
+    // CodeEditor::currentLspErrors / lastLspDiagnostics / globalLspErrors — это
+    // глобальные переменные «последнего файла». Ячейки блокнота вызываются по
+    // одной на каждое обновление, и если бы они писали туда, кэш перезаписывался
+    // бы на каждую ячейку, а .py-вкладки читали бы диагностику чужой ячейки
+    // (и наоборот, открытие .py после блокнота оставляло «залипшую» ошибку).
+    // В embedded-режиме глобальные кэши НЕ трогаем — только собственные поля
+    // этого редактора (m_currentLspSelections / лист всплывающих карточек).
+    // Поведение обычного файла (embedded == false) — без изменений.
+    // =========================================================================
+    const bool skipGlobalCache = m_embeddedMode;
+
     // 2. Очищаем списки перед заполнением
-    Neuro_programm::globalLspErrors.clear();
-    CodeEditor::currentLspErrors.clear();
-    CodeEditor::lastLspDiagnostics.clear();
-    CodeEditor::lastLspDiagnosticsFilePath = this->currentFilePath;
+    if (!skipGlobalCache) {
+        Neuro_programm::globalLspErrors.clear();
+        CodeEditor::currentLspErrors.clear();
+        CodeEditor::lastLspDiagnostics.clear();
+        CodeEditor::lastLspDiagnosticsFilePath = this->currentFilePath;
+    }
 
     // ОБЪЯВЛЯЕМ ВЕКТОР ПЕРЕД ЦИКЛОМ:
     std::vector<DiagnosticIssue> overlayIssues;
@@ -2721,29 +2986,31 @@ void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &
         overlayIssues.push_back(issue);
 
         // Для всплывающих карточек ToolTip в Neuro_programm
-        Neuro_programm::LspErrorData neuroData;
-        neuroData.line = issue.line;
-        neuroData.startChar = issue.column;
-        neuroData.endChar = qMax(0, selection.cursor.selectionEnd() - blockStartPos);
-        neuroData.isError = issue.isError;
-        neuroData.message = issue.message;
-        Neuro_programm::globalLspErrors.append(neuroData);
+        if (!skipGlobalCache) {
+            Neuro_programm::LspErrorData neuroData;
+            neuroData.line = issue.line;
+            neuroData.startChar = issue.column;
+            neuroData.endChar = qMax(0, selection.cursor.selectionEnd() - blockStartPos);
+            neuroData.isError = issue.isError;
+            neuroData.message = issue.message;
+            Neuro_programm::globalLspErrors.append(neuroData);
 
-        // Кэш для ИИ-чата: человекочитаемая строка на диагностику.
-        if (!issue.message.trimmed().isEmpty()) {
-            CodeEditor::lastLspDiagnostics << QStringLiteral("%1, строка %2: %3")
-                .arg(issue.isError ? QStringLiteral("ошибка") : QStringLiteral("предупреждение"))
-                .arg(issue.line + 1)
-                .arg(issue.message.trimmed());
+            // Кэш для ИИ-чата: человекочитаемая строка на диагностику.
+            if (!issue.message.trimmed().isEmpty()) {
+                CodeEditor::lastLspDiagnostics << QStringLiteral("%1, строка %2: %3")
+                    .arg(issue.isError ? QStringLiteral("ошибка") : QStringLiteral("предупреждение"))
+                    .arg(issue.line + 1)
+                    .arg(issue.message.trimmed());
+            }
+
+            // Для внутреннего списка CodeEditor
+            CodeEditor::LspErrorData editorData;
+            editorData.line = issue.line;
+            editorData.startChar = issue.column;
+            editorData.endChar = qMax(0, selection.cursor.selectionEnd() - blockStartPos);
+            editorData.isError = issue.isError;
+            CodeEditor::currentLspErrors.append(editorData);
         }
-
-        // Для внутреннего списка CodeEditor
-        CodeEditor::LspErrorData editorData;
-        editorData.line = issue.line;
-        editorData.startChar = issue.column;
-        editorData.endChar = qMax(0, selection.cursor.selectionEnd() - blockStartPos);
-        editorData.isError = issue.isError;
-        CodeEditor::currentLspErrors.append(editorData);
     }
 
     // 3. Отдаем сформированный вектор в ErrorOverlayWidget
@@ -2753,7 +3020,10 @@ void CodeEditor::applySelectionsFromLsp(const QList<QTextEdit::ExtraSelection> &
     }
 
     // 4. Обновление статус-бара главного окна
-    if (Neuro_programm::self) {
+    //    В embedded-режиме (ячейка блокнота) НЕ трогаем глобальный статусбар и
+    //    таблицу проблем: их владелец — текущая .py-вкладка. Иначе диагностика
+    //    одной ячейки вытеснила бы ошибки открытого файла.
+    if (Neuro_programm::self && !skipGlobalCache) {
         int errCount = 0;
         int warnCount = 0;
         for (const auto& sel : m_currentLspSelections) {
@@ -2913,6 +3183,51 @@ void CodeEditor::requestLocalHover()
     if (m_hoverLine < 0 || m_hoverPath.isEmpty()) return;
 
     // --- 1. ДИАГНОСТИКА под курсором -----------------------------------------
+    if (m_hoverErrored) {
+        // 1a. Свои селекции редактора (работает и в ячейке блокнота, где
+        //     глобальный кэш сознательно не пишется), 1b. затем глобальный кэш.
+        QList<LspDiagnostics::HoverHit> hits =
+            LspDiagnostics::issuesAtPosition(m_currentLspSelections, m_hoverLine, m_hoverChar);
+        if (!hits.isEmpty()) {
+            const LspDiagnostics::HoverHit &top = hits.first();
+            const QColor col = LspDiagnostics::waveColor(top.severity);
+            const QString badgeBg = col.lighter(190).name();
+            const QString badgeColor = col.darker(125).name();
+            const QString badgeText = top.isStyle
+                                          ? tr("Стиль")
+                                          : LspDiagnostics::severityLabel(top.severity);
+            QString codeTag;
+            if (!top.code.isEmpty()) {
+                codeTag = QStringLiteral(
+                              "&nbsp;&nbsp;<span style='color:#57609A;font-family:monospace;"
+                              "font-size:11px;'>%1</span>")
+                              .arg(top.code.toHtmlEscaped());
+            }
+            QString extra;
+            if (hits.size() > 1)
+                extra = QStringLiteral(
+                            "<div style='color:#6E7781;font-size:10px;margin-top:4px;'>"
+                            "+ ещё %1 на этой строке</div>")
+                            .arg(hits.size() - 1);
+
+            const QString html = QString(
+                "<div style='font-family:sans-serif;font-size:12px;'>"
+                "<div style='margin-bottom:4px;'>"
+                "<span style='background-color:%1;color:%2;font-size:10px;font-weight:bold;"
+                "padding:1px 6px;border-radius:9px;'>%3</span>%4"
+                "</div>"
+                "<div style='color:#24292F;line-height:135%;margin-top:3px;'>%5</div>"
+                "<div style='color:#6E7781;font-size:10px;margin-top:4px;'>Стр. %6</div>"
+                "%7"
+                "</div>")
+                .arg(badgeBg, badgeColor, badgeText.toHtmlEscaped(), codeTag,
+                     top.message.toHtmlEscaped(), QString::number(top.line + 1), extra);
+
+            showHoverCard(html);
+            return;
+        }
+    }
+
     if (m_hoverErrored && Neuro_programm::self) {
         const QList<Neuro_programm::LspErrorData> errors =
             Neuro_programm::getCachedErrorsForFile(m_hoverPath);
@@ -4001,6 +4316,17 @@ void CodeEditor::handleGutterClick(const QPoint &pos)
 
             int lineNumber = blockNumber + 1; // Человеческий номер строки (с 1)
 
+            // Embedded-режим: клик попал в зону иконки гуттера? Тогда это
+            // «▶ запустить» / «✖ повторить тест», а НЕ установка брейкпоинта.
+            if (m_embeddedMode && !m_gutterMarks.isEmpty()
+                && m_gutterMarks.value(lineNumber, GutterMark::None) != GutterMark::None) {
+                // Зона иконки — правый край жёлоба (зона фолдинга по ширине).
+                if (pos.x() >= lineNumberAreaWidth() - kFoldZoneWidth) {
+                    handleGutterIconClick(lineNumber);
+                    break;
+                }
+            }
+
             // Инвертируем состояние точки останова в динамическом массиве
             if (currentBps.contains(lineNumber)) {
                 currentBps.removeOne(lineNumber); // Убираем брейкпоинт
@@ -4062,20 +4388,268 @@ void CodeEditor::processSubmittedPrompt(const QString &promptText)
 
 void CodeEditor::wheelEvent(QWheelEvent *e)
 {
-    // Если зажат Ctrl — меняем масштаб колесиком
-    if (e->modifiers() & Qt::ControlModifier) {
-        int delta = e->angleDelta().y();
-        if (delta > 0) {
-            zoomInText(1);
-        } else if (delta < 0) {
-            zoomOutText(1);
-        }
+    // Решение «куда уходит колесо» — в wheeldispatch.h (чистая функция,
+    // покрыта тестом). Здесь только применение к виджету.
+    QScrollBar *vbar = verticalScrollBar();
+    const bool scrollable = vbar && vbar->maximum() > vbar->minimum();
+
+    WheelDispatch::Context ctx;
+    ctx.embedded   = m_embeddedMode;
+    ctx.focused    = hasFocus();
+    ctx.ctrl       = e->modifiers().testFlag(Qt::ControlModifier);
+    ctx.shift      = e->modifiers().testFlag(Qt::ShiftModifier);
+    ctx.scrollable = scrollable;
+    ctx.atTop      = vbar && vbar->value() <= vbar->minimum();
+    ctx.atBottom   = vbar && vbar->value() >= vbar->maximum();
+    ctx.deltaY     = e->angleDelta().y();
+
+    switch (WheelDispatch::decide(ctx)) {
+    case WheelDispatch::Action::ZoomIn:
+        zoomInText(1);
         e->accept();
+        return;
+
+    case WheelDispatch::Action::ZoomOut:
+        zoomOutText(1);
+        e->accept();
+        return;
+
+    case WheelDispatch::Action::ScrollParent:
+        // Ячейка не прокручивается сама — листаем документ.
+        e->ignore();
+        return;
+
+    case WheelDispatch::Action::ScrollSelf: {
+        const int px = WheelDispatch::scrollPixelsFor(ctx.deltaY, fontMetrics().height());
+        if (px != 0) {
+            vbar->setValue(vbar->value() - px);
+            e->accept();
+            return;
+        }
+        // Дельта мельче пикселя (тачпад) — обычная прокрутка текста.
+        QPlainTextEdit::wheelEvent(e);
         return;
     }
 
-    // Обычная прокрутка
+    case WheelDispatch::Action::PassThrough:
+        break;
+    }
+
+    // Обычная прокрутка (.py-вкладка и мелкие дельты).
     QPlainTextEdit::wheelEvent(e);
+}
+
+// ---------------------------------------------------------------------------
+// Embedded-режим
+// ---------------------------------------------------------------------------
+void CodeEditor::setEmbeddedMode(bool enabled)
+{
+    if (m_embeddedMode != enabled) {
+        m_embeddedMode = enabled;
+
+        if (enabled) {
+            // Миникарта в ячейке не нужна и только отнимает место.
+            setMinimapEnabled(false);
+            // Вертикальная полоса ВСЕГДА: высота карточки ограничена (порог
+            // m_embeddedMaxHeight), и полоса честно показывает, что внутри есть
+            // ещё код. Раньше она пряталась, и длинные ячейки выглядели
+            // «обрубленными» без всякой индикации.
+            setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+            setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            // Горизонтальная полоса не должна перекрывать последнюю строку.
+            setLineWrapMode(QPlainTextEdit::NoWrap);
+            // Жёлоб считаем по-новому (3 цифры вместо 4).
+            updateLineNumberAreaWidth(0);
+        } else {
+            setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            setLineWrapMode(QPlainTextEdit::WidgetWidth);
+            setMinimumHeight(0);
+            setMaximumHeight(QWIDGETSIZE_MAX);
+            updateLineNumberAreaWidth(0);
+        }
+    }
+
+    // Высоту пересчитываем ВСЕГДА, даже если режим не менялся.
+    //
+    // Раньше здесь стоял ранний return при уже включённом режиме. В блокноте
+    // режим включается в конструкторе редактора, а текст приходит позже
+    // (CellWidget::initFromData → setSourceSilently → updateEmbeddedHeight) —
+    // и у КАРТОЧЕК, ПЕРЕСОЗДАННЫХ при смене типа ячейки, этого вызова не
+    // происходило: все они оставались высотой ~30 px (одна строка). Живой
+    // замер при смене типа: heights = 30,30,30,30,30,30,30,30,30,30 вместо
+    // 235,452,452,… — из-за этого прокрутка некуда было ставить, и документ
+    // прыгал в начало.
+    if (enabled)
+        updateEmbeddedHeight();
+}
+
+void CodeEditor::setJsonViewMode(bool on)
+{
+    if (m_jsonViewMode == on)
+        return;
+    m_jsonViewMode = on;
+
+    // Перенос строк в Json-виде выключаем всегда: длинная строка уходит
+    // вправо под горизонтальную прокрутку, а не ломается с левого края
+    // (именно это создавало впечатление «текста без отступов»).
+    this->setWordWrapMode(on ? QTextOption::NoWrap
+                             : QTextOption::WrapAtWordBoundaryOrAnywhere);
+
+    // Точки не включаем: Json-вид должен выглядеть как файл в Kate.
+    // Показ пробелов — отдельный флаг, см. setShowSpacesAndTabs.
+    applyShowSpacesTabs();
+    this->viewport()->update();
+}
+
+void CodeEditor::setShowSpacesAndTabs(bool on)
+{
+    if (m_showSpacesTabs == on)
+        return;
+    m_showSpacesTabs = on;
+    applyShowSpacesTabs();
+    this->viewport()->update();
+}
+
+// Пробелы рисуются только когда включён Json-вид И пользователь попросил
+// показать пробелы: иначе на .py-вкладках ничего не меняется.
+void CodeEditor::applyShowSpacesTabs()
+{
+    QTextOption option = this->document()->defaultTextOption();
+    option.setFlags(m_jsonViewMode && m_showSpacesTabs
+                        ? QTextOption::Flags(QTextOption::ShowTabsAndSpaces)
+                        : QTextOption::Flags());
+    this->document()->setDefaultTextOption(option);
+}
+
+void CodeEditor::setLanguage(Language lang)
+{
+    if (m_language == lang)
+        return;
+    m_language = lang;
+
+    // Два независимых хайлайтера, активен ровно один. Переключение
+    // «отцепить от документа» — штатный способ Qt выключить подсветку:
+    // QSyntaxHighlighter со сменой документа сам снимает свои форматы.
+    const bool wantPython = (lang == Language::Python);
+    const bool wantJson = (lang == Language::Json);
+
+    if (wantPython && m_highlighter && m_highlighter->document() != document()) {
+        m_highlighter->setDocument(document());
+        m_highlighter->rehighlight();
+    }
+    if (!wantPython && m_highlighter && m_highlighter->document())
+        m_highlighter->setDocument(nullptr);
+
+    if (wantJson && m_jsonHighlighter) {
+        m_jsonHighlighter->setDocument(document());
+        m_jsonHighlighter->loadThemeSettings();   // цвета — из текущей темы
+    } else if (!wantJson && m_jsonHighlighter && m_jsonHighlighter->document()) {
+        m_jsonHighlighter->setDocument(nullptr);
+    }
+}
+
+// Повторная раскраска синтаксиса после того, как документ уже разложен.
+//
+// Проблема, которую это лечит (жалоба «одиночный .py открылся без подсветки,
+// перезапуск IDE помогает»): QSyntaxHighlighter считает формат блока ТОЛЬКО
+// когда он кому-то понадобился, и хранит результат внутри блока. Документ,
+// загруженный в ещё не разложенную вкладку, не запрашивается — результата
+// нет. Дальше форматы так и не появляются, хотя код, свёртка и LSP работают.
+// rehighlight() пересчитывает все блоки принудительно и недорог для файла
+// в несколько тысяч строк.
+void CodeEditor::refreshHighlighting()
+{
+    QTextDocument *doc = document();
+    if (!doc)
+        return;
+
+    switch (m_language) {
+    case Language::Python: {
+        // Хайлайтер ищем и в поле, и среди детей документа: поле могло
+        // разойтись с документом, если по какой-то ветке setLanguage()
+        // отцеплял его (setDocument(nullptr)) и обратно не прицепил.
+        PythonHighlighter *hl = m_highlighter;
+        if (!hl || hl->document() != doc)
+            hl = doc->findChild<PythonHighlighter*>();
+        if (!hl)
+            return;
+        if (hl->document() != doc)
+            hl->setDocument(doc);      // сам подхватит документ и пересчитает
+        m_highlighter = hl;
+        hl->rehighlight();
+        break;
+    }
+    case Language::Json: {
+        JsonSyntaxHighlighter *jl = m_jsonHighlighter;
+        if (!jl || jl->document() != doc)
+            jl = doc->findChild<JsonSyntaxHighlighter*>();
+        if (!jl)
+            return;
+        if (jl->document() != doc)
+            jl->setDocument(doc);
+        m_jsonHighlighter = jl;
+        jl->rehighlight();
+        break;
+    }
+    case Language::Plain:
+        break;
+    }
+}
+
+int CodeEditor::updateEmbeddedHeight()
+{
+    if (!m_embeddedMode)
+        return height();
+
+    // Высота считается по БЛОКАМ (см. embeddedheight.h: document()->size()
+    // до первой раскладки отдаёт строки, а не пиксели).
+    const int lineH = fontMetrics().height();
+    const int chrome = frameWidth() * 2 + 4;   // рамка + документные отступы
+    const int contentPx = EmbeddedHeight::documentHeightPx(document(), lineH);
+
+    const EmbeddedHeight::Result r =
+        EmbeddedHeight::compute(contentPx, lineH, m_embeddedMaxHeight, chrome);
+
+    // Вертикальная полоса — ВСЕГДА: в карточке видно максимум порог строк,
+    // и полоса честно показывает, что внутри есть ещё код. Скрытая полоса
+    // делала длинные ячейки «обрубленными» без индикации.
+    setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+
+    int target = r.height + verticalScrollBar()->sizeHint().width();
+    if (target != height()) {
+        setFixedHeight(target);
+        updateGeometry();
+    }
+    return target;
+}
+
+// ---------------------------------------------------------------------------
+// Гуттер-иконки (embedded-режим)
+// ---------------------------------------------------------------------------
+void CodeEditor::setGutterMarks(const QMap<int, GutterMark> &marks1Based)
+{
+    if (m_gutterMarks == marks1Based)
+        return;
+    m_gutterMarks = marks1Based;
+    if (lineNumberArea)
+        lineNumberArea->update();
+}
+
+void CodeEditor::clearGutterMarks()
+{
+    setGutterMarks(QMap<int, GutterMark>());
+}
+
+bool CodeEditor::handleGutterIconClick(int line1Based)
+{
+    const GutterMark mark = gutterMarkAt(line1Based);
+    // Stale кликабелен так же, как провал: «перепроверить это».
+    if (mark != GutterMark::Runnable && mark != GutterMark::TestFailed
+        && mark != GutterMark::Stale)
+        return false;
+    emit gutterRunRequested(m_cellId, line1Based);
+    return true;
 }
 
 void CodeEditor::zoomInText(int step)
@@ -4702,10 +5276,12 @@ void CodeEditor::setAllLspDiagnostics(const QJsonArray &diagnosticsArray)
                 else endPos++;
             }
 
-            // 1. Создаем графическое выделение (волнистую линию)
+            // 1. Создаем графическое выделение (волнистую линию).
+            // Цвет — по уровню LSP (ошибка/предупреждение/информация/
+            // подсказка), та же палитра, что у блокнота.
             QTextEdit::ExtraSelection sel;
             sel.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-            sel.format.setUnderlineColor(severity == 1 ? Qt::red : QColor(255, 165, 0));
+            sel.format.setUnderlineColor(LspDiagnostics::waveColor(severity));
 
             QTextCursor cursor(this->document());
             cursor.setPosition(startPos);

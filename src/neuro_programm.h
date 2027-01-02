@@ -54,6 +54,23 @@
 
 class JupyterClient;
 class JupyterManager;
+class ProjectSearchDock;
+class DocsDock;
+class TabSearchField;
+class QWidgetAction;
+class NotebookLspBridge;
+class NotebookHeaderBar;
+class NotebookToolbar;
+// Не forward-декларация: слот activeNotebook() кладёт NotebookWidget* в
+// метаобъект (SlotData<NotebookWidget *() const>), и moc-код
+// Neuro_programm проверяет полноту типа ещё до того, как notebookwidget.h
+// увиден в единице трансляции. Это давало
+//   «defining 'NotebookWidget', which previously failed to be complete in a
+//    SFINAE context [-Wsfinae-incomplete=]» (GCC 16).
+// Нужен полный тип уже здесь; цикла включений нет — notebookwidget.h не
+// включает neuro_programm.h.
+#include "notebookwidget.h"
+#include "notebookstatusbar.h"  // третья строка заголовка (Python · CPU/GPU)
 class AI_panel;
 class AiChatSplitPanel;
 class AiChatController;
@@ -73,8 +90,27 @@ class Neuro_programm : public QMainWindow
     Q_OBJECT
 
     friend class panel_other;
+    // Мост LSP для редактора Jupyter-блокнота: ему нужен доступ к
+    // sendLspNotification(), чтобы отправлять didOpen/didChange/didClose
+    // для overlay-файлов ячеек без дублирования транспорта.
+    friend class NotebookLspBridge;
 
 public:
+
+    // «Мне повезёт» (кнопка 🎲 в поле меню): открыть документацию по
+    // контексту. context пустой — берём выделение/слово под курсором.
+    // Публично: вызывается из приёмочных прогонов main.cpp.
+    void showDocs(const QString &context = QString());
+
+    // Цепочка под курсором: «np.zeros», «torch.nn.Linear», «BaseModel».
+    // Отличается от CodeEditor::textUnderCursor() тем, что захватывает
+    // атрибуты через точку — без этого маркеры библиотек (np., pd., torch.)
+    // не срабатывают никогда.
+    QString chainUnderCursor(CodeEditor *editor) const;
+
+    // Отсев паспорта символа: локальные имена и комментарии не должны
+    // перебивать эвристику по слову.
+    bool qualnameIsUseful(const QString &qualname, const QString &word) const;
     // Раскладка панелей редактора (состав сплит-режима).
     // Все раскладки делят ВСЮ рабочую область редактора (левая половина +
     // правая панель, растянутая на всю ширину):
@@ -117,6 +153,10 @@ public:
     // Открыть файл в редакторе и отдать его LSP на диагностику.
     // Публичная точка входа для тестов/сценариев; сама IDE зовёт внутренние.
     void openFileForDiagnostics(const QString &path);
+
+    // Приёмка .py-режима (только debug): окно чек-листа + инструменты для
+    // отдельных пунктов (вставка ошибки, переоткрытие файла).
+    void showPyBaselineChecklist();
     // Путь к файлу лога приложения (Logs/application_log_*.txt текущей сессии).
     static QString currentLogFilePath() { return s_currentLogFilePath; }
     void updateStatusLogText(const QString &text, const QString &colorHtml = QStringLiteral("#eff0f1")) {
@@ -218,12 +258,26 @@ protected:
 protected slots:
     void new_progect();
     void openNewFileInEditor(const QString &absoluteFilePath);
+    // Открывает .ipynb своим редактором (NotebookWidget) вместо CodeEditor.
+    // Вызывается из openNewFileInEditor по расширению файла.
+    void openNotebookInEditor(const QString &absoluteFilePath);
+    // Блокнот текущей страницы стека (или nullptr, если открыт обычный файл).
+    // Нужен сохранению, поиску и пробросу горячих клавиш.
+    NotebookWidget *activeNotebook() const;
+    // Переносит строки общего заголовка (тулбар блокнота + вторая строка со
+    // счётчиками) на активный блокнот и показывает/прячет их в зависимости
+    // от того, открыта ли страница блокнота.
+    void attachNotebookHeader();
     void open_settings();
     void onOpenProjectMenuTriggered();
     void onSaveProjectMenuTriggered();
     void open_about_program();
     void close_program();
     void saveProjectAs();
+    // «Сохранить как» для блокнота Jupyter: диалог с фильтром .ipynb и
+    // запись через NotebookDocument. Вызывается из saveProjectAs(), когда
+    // активен блокнот; проектную ветку не трогает.
+    void saveNotebookAs(NotebookWidget *nb);
     void onFindNext();
     void onFindPrev();
     void onSelectAll();
@@ -281,6 +335,31 @@ private:
     bool showSaveConfirmationDialog();
     void injectFinalMetricsToVariableTree(const QString &name, const QString &value, const QString &type);
     void jumpToCodeLine(const QString &filePath, int lineNumber);
+    // Исторический прямой прыжок (только центр, без сплита). Оставлен
+    // для сравнения поведения; рабочий путь — revealInEditor().
+    void jumpToCodeLineLegacy(const QString &filePath, int lineNumber);
+
+    // Единая точка перехода «результат поиска → редактор».
+    // Обычный файл: открыть и поставить курсор с выделением [startCol,endCol).
+    // Блокнот: открыть, найти ячейку по cellId и перейти к локальной строке.
+    // Сплит: переходим в АКТИВНУЮ половину, а не всегда в левую.
+    void revealInEditor(const QString &filePath, int line0, int startCol, int endCol,
+                        const QString &cellId = QString());
+
+    // Док «Поиск по проекту»: ленивое создание и открытие по Ctrl+Shift+F.
+    void setupProjectSearchDock();
+    void showProjectSearch(const QString &selectedText = QString());
+    QString selectionForProjectSearch() const;
+
+
+    // Паспорт символа для 🎲: запускает scripts/fetch_docs.py (jedi) по
+    // позиции курсора и возвращает полное имя + адрес страницы.
+    struct HoverDocsResult {
+        bool ok = false;
+        QString qualname;
+        QString url;
+    };
+    HoverDocsResult requestSymbolDocs(CodeEditor *editor) const;
     void validatePythonSyntax(const QString &filePath);
     void setupSessionTableConnections();
     QTimer *linterDebounceTimer = nullptr;
@@ -298,6 +377,25 @@ private:
     QMap<CodeEditor*, QVector<ScrollMarker>> m_diffMarkers;
     void setupCompactSearchPanel();
     QPointer<CodeEditor> m_activeEditor;
+    // Мост LSP блокнота: единственный на приложение (в IDE открыт один
+    // блокнот за раз как активный документ). Создаётся лениво в
+    // NotebookWidget, при закрытии ноутбука владелец его удаляет, здесь
+    // хранится лишь наблюдаемая ссылка (QPointer сам обнулится).
+    QPointer<NotebookLspBridge> m_notebookLspBridge;
+
+    // Общий двухстрочный заголовок IDE (макет 2.png): строка 1 — панель
+    // активного блокнота, строка 2 — NotebookHeaderBar.
+    QWidget *m_notebookHeaderContainer = nullptr;
+    NotebookHeaderBar *m_notebookHeaderBar = nullptr;
+    // Третья строка заголовка: «Python X.Y.Z · CPU/GPU: активен».
+    NotebookStatusBar *m_notebookStatusBar = nullptr;
+    QPointer<NotebookWidget> m_attachedNotebook;
+    // Подключения панели заголовка к текущему блокноту (снимаются при
+    // переключении на другой, иначе обработчики дублируются).
+    QVector<QMetaObject::Connection> m_headerBarConnections;
+    void updateNotebookHeaderVisibility();
+    // Подогнать высоту заголовка под число видимых строк (1–3).
+    void updateNotebookHeaderHeight();
     void relocateSearchPanelToActiveEditor(bool focusInput = false);
     void updateSearchPanelMode(bool compact);
     struct CachedFileDiagnostics {
@@ -399,6 +497,12 @@ private:
     LocalAiManager* m_aiManager;
     QMenu *toolsMenu;
     QMenuBar *customMenuBar;
+    // Контейнер строки файлового меню: [QMenuBar][распорка][поле поиска][9px].
+    // Нужен потому, что QMenuBar не умеет держать виджет у правого края
+    // (QWidgetAction получает ~7px и схлопывается).
+    QWidget *m_menuBarRow = nullptr;
+    // Поле «Поиск по проекту» в правом краю панели файлового меню.
+    TabSearchField *m_tabSearchField = nullptr;
     QAction *actControlPanel = nullptr;
     QAction *actDebug = nullptr;
     QAction *actProject = nullptr;
@@ -432,6 +536,13 @@ private:
     QWidget *rsc4;
     Savedata *rsc5;
     Search *search;
+    // Вертикальная панель глобального поиска по проекту (отдельный QDockWidget).
+    // QPointer: док — ребёнок QMainWindow, удаляется штатно при закрытии окна.
+    QPointer<ProjectSearchDock> m_projectSearchDock;
+    // Встроенный просмотр документации (кнопка 🎲). Создаётся лениво:
+    // QWebEngineView не поднимается, пока пользователь не открыл доки.
+    QPointer<DocsDock> m_docsDock;
+    QAction *m_actProjectSearch = nullptr;
     QFileSystemModel *projectModel = nullptr;
     ProjectRootProxyModel *projectProxyModel = nullptr;
     SidebarNavigator *m_sidebarNavigator = nullptr;
@@ -849,7 +960,11 @@ private:
     void updateAiStackCache();
     QString cachedOllamaVersion;
     QProcess *torchCacheProc = nullptr;
+public:
+    // Доступ к активному редактору для приёмочных прогонов (main.cpp):
+    // нужно поставить курсор на конкретную строку перед вызовом 🎲.
     CodeEditor* getCurrentEditor();
+private:
     void highlightCurrentMatch(QTextCursor symbolCursor);
     void updateFunctionNavigator(CodeEditor *editor);
     void on_btnSidebarTerminal_clicked();

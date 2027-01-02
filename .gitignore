@@ -13,3 +13,7 @@ Logs/
 projects/
 models/
 libs/
+
+# Python-кэш и артефакты
+__pycache__/
+*.pyc

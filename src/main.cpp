@@ -6,13 +6,18 @@
 #include <QStyleFactory>
 #include <QDir>
 #include <QFile>
+#include <QTextBlock>
+#include <QTextCursor>
 #include <QTextStream>
 #include <iostream>
 #include <QMutex>       // ОБЯЗАТЕЛЬНО: Подключаем мьютекс для защиты потоков!
 #include <QMutexLocker>
 #include <QVBoxLayout>
+#include <QDockWidget>
 #include <QGraphicsDropShadowEffect>
 #include <QFontInfo>
+#include "tabsearchfield.h"
+#include "projectsearchpanel.h"
 #include <execinfo.h>
 #include <unistd.h>
 
@@ -399,9 +404,117 @@ int main(int argc, char *argv[])
     updateSplashMessage("Отрисовка главного окна приложения...  \n ");
     w.showMaximizedOnScreen();
 
+
+
     // Плавный финиш заставки: она закроется ровно в тот момент, когда окно w полностью отрисуется
     splash->finish(&w);
     delete splash;
+
+#ifndef NDEBUG
+    // ---------------------------------------------------------------------
+    // Инструмент приёмки (только debug-сборка, только по env-флагу).
+    //
+    //   PTS_OPEN_FILE=<path>     открыть файл после старта как по двойному
+    //                            клику в дереве проекта (для приёмочных
+    //                            прогонов tools/py_baseline_check.py и
+    //                            tools/nb_runner_smoke.py);
+    //   PTS_QUIT_AFTER_MS=<ms>   корректно закрыть окно через N мс.
+    //
+    // В релизной сборке кода нет (#ifndef NDEBUG), поэтому ни на поведение,
+    // ни на размер релиза не влияет.
+    // ---------------------------------------------------------------------
+    if (const QByteArray openFile = qgetenv("PTS_OPEN_FILE"); !openFile.isEmpty()) {
+        const QString path = QString::fromLocal8Bit(openFile);
+        QTimer::singleShot(1200, &w, [&w, path]() { w.openFileForDiagnostics(path); });
+        qInfo() << "[ACCEPTANCE] автооткрытие файла:" << path;
+    }
+    if (const QByteArray quitAfter = qgetenv("PTS_QUIT_AFTER_MS"); !quitAfter.isEmpty()) {
+        QTimer::singleShot(quitAfter.toInt(), &w, [&w]() { w.close(); });
+    }
+    // Приёмка 🎲 на РЕАЛЬНОМ файле: поставить курсор на строку и нажать
+    // «Мне повезёт», затем снять снимок окна.
+    //   PTS_DOCS_FILE=<path>    файл, который открывает PTS_OPEN_FILE
+    //   PTS_DOCS_LINE=1-based   строка курсора
+    //   PTS_DOCS_COL=1-based    колонка курсора
+    //   PTS_GRAB_WINDOW=<png>   снимок окна после открытия дока
+    if (qEnvironmentVariableIsSet("PTS_DOCS_LINE")) {
+        const int line = qgetenv("PTS_DOCS_LINE").toInt();
+        const int col = qMax(1, qgetenv("PTS_DOCS_COL").toInt());
+        QTimer::singleShot(4000, &w, [&w, line, col]() {
+            auto *ed = w.getCurrentEditor();
+            if (!ed) {
+                qWarning() << "[ACCEPTANCE] активный редактор не найден";
+                return;
+            }
+            // Ставим курсор на конкретную позицию по НОМЕРУ СИМВОЛА в
+            // документе — без MoveAnchor-навигации по строкам (она уезжала
+            // на соседнюю строку из-за разных символов перевода строки).
+            const QTextBlock targetBlock = ed->document()->findBlockByNumber(line - 1);
+            QTextCursor c = ed->textCursor();
+            c.setPosition(qMin(targetBlock.position() + col - 1,
+                               targetBlock.position() + qMax(0, targetBlock.length() - 1)));
+            ed->setTextCursor(c);
+            qInfo().noquote() << "[ACCEPTANCE] 🎲 на строке" << line
+                              << "символ:" << w.chainUnderCursor(ed);
+            w.showDocs(QString());
+        });
+    }
+    // Снимок строки файлового меню с полем «Поиск по проекту» из ЖИВОГО окна.
+    // Нужен для приёмки вёрстки: внешний скриншот под Xvfb не снимается
+    // (нет оконного менеджера), а grab() работает всегда.
+    if (const QByteArray grabPath = qgetenv("PTS_GRAB_MENUBAR"); !grabPath.isEmpty()) {
+        const QString path = QString::fromLocal8Bit(grabPath);
+        QTimer::singleShot(2500, &w, [&w, path]() {
+            if (QWidget *row = w.findChild<QWidget*>(QStringLiteral("menuBarRow"))) {
+                row->grab().save(path);
+                qInfo() << "[ACCEPTANCE] снимок строки меню:" << path
+                        << "размер:" << row->size();
+            } else {
+                qWarning() << "[ACCEPTANCE] menuBarRow не найден";
+            }
+        });
+    }
+    // Сквозная приёмка поля: ввести текст в поле меню, нажать Enter и
+    // проверить, что док поиска открылся и вернул совпадения.
+    //   PTS_MENUBAR_QUERY=<текст>   запрос
+    //   PTS_GRAB_WINDOW=<файл>      снимок всего окна после поиска
+    if (const QByteArray query = qgetenv("PTS_MENUBAR_QUERY"); !query.isEmpty()) {
+        const QString text = QString::fromLocal8Bit(query);
+        QTimer::singleShot(2000, &w, [&w, text]() {
+            auto *field = w.findChild<TabSearchField*>(QStringLiteral("tabSearchField"));
+            if (!field) {
+                qWarning() << "[ACCEPTANCE] поле в строке меню не найдено";
+                return;
+            }
+            // Корень проекта для приёмки: без открытого проекта искать негде.
+            // Док создаётся по showProjectSearch(), поэтому корень ставим уже
+            // после того, как поле его открыло.
+            field->setText(text);
+            QMetaObject::invokeMethod(field, [field]() { emit field->returnPressed(); });
+            qInfo() << "[ACCEPTANCE] запрос из поля меню:" << text;
+
+            if (const QByteArray rootDir = qgetenv("PTS_MENUBAR_ROOT"); !rootDir.isEmpty()) {
+                if (auto *panel = field->window()->findChild<ProjectSearchPanel*>()) {
+                    panel->setProjectRoot(QString::fromLocal8Bit(rootDir));
+                    panel->setQuery(text);
+                    qInfo() << "[ACCEPTANCE] корень поиска:" << panel->projectRoot();
+                }
+            }
+        });
+    }
+    if (const QByteArray winPath = qgetenv("PTS_GRAB_WINDOW"); !winPath.isEmpty()) {
+        const QString path = QString::fromLocal8Bit(winPath);
+        QTimer::singleShot(6000, &w, [&w, path]() {
+            w.grab().save(path);
+            if (auto *dock = w.findChild<QDockWidget*>(QStringLiteral("projectSearchDock")))
+                qInfo() << "[ACCEPTANCE] док поиска:"
+                        << (dock->isVisible() ? "ОТКРЫТ" : "ЗАКРЫТ")
+                        << "снимок окна:" << path;
+            else
+                qWarning() << "[ACCEPTANCE] док поиска не создан";
+        });
+    }
+#endif
 
     int execResult = QApplication::exec();
 

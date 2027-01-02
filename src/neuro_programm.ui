@@ -354,6 +354,39 @@ QPushButton:disabled {
       </layout>
      </widget>
     </item>
+    <item row="1" column="1">
+     <!--
+       Общий двухстрочный заголовок IDE (макет 2.png).
+
+       Строка 1 — NotebookToolbar активного блокнота: ядро, undo/redo,
+       «Отображение»/«Тесты», «Запустить всё»/«Стоп». Строка 2 —
+       NotebookHeaderBar: «+ Ячейка», имя ячейки, счётчики ошибок и
+       «Диагностика». Обе панели наполняются в коде (Neuro_programm::
+       attachNotebookHeader) и видны только на странице блокнота.
+     -->
+     <widget class="QWidget" name="notebookHeaderContainer" native="true">
+      <property name="visible">
+       <bool>false</bool>
+      </property>
+      <layout class="QVBoxLayout" name="notebookHeaderLayout">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+      </layout>
+     </widget>
+    </item>
     <item row="2" column="1">
      <widget class="QSplitter" name="mainHorizontalSplitter">
       <property name="orientation">

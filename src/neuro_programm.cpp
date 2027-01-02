@@ -8,6 +8,17 @@
 #include "settings.h"
 #include "breezeflatstyle.h"
 #include "codeeditor.h"
+#include "lspdiagnosticselections.h"
+#include "notebooklspbridge.h"
+#include "notebookheaderbar.h"
+#include "notebooktoolbar.h"
+#include "notebookexecutor.h"
+#include "baselinechecklist.h"
+#include "filekind.h"
+#include "notebookwidget.h"
+#include "cellwidget.h"
+
+
 #include "aichatsplitpanel.h"
 #include "aichatwidget.h"
 #include "aichatcontroller.h"
@@ -40,6 +51,10 @@
 #include "all_spisok_progects_panel.h"
 #include "run_modes.h"
 #include "overviewscrollbar.h"
+#include "tabsearchfield.h"
+#include "docsdock.h"
+#include "idepanewidth.h"
+#include "docslookup.h"
 
 #include <QFileSystemModel>
 #include <QFrame>
@@ -94,6 +109,7 @@
 #include <QGraphicsDropShadowEffect>
 #include <QBitmap>
 #include <QMenu>
+#include <QWidgetAction>
 #include <QPalette>
 #include <QColor>
 #include <QActionGroup>
@@ -869,8 +885,40 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     // Внутри конструктора Neuro_programm:
     this->setAttribute(Qt::WA_TranslucentBackground, false);
 
+    // Общий двухстрочный заголовок IDE (макет 2.png). Контейнер объявлен в
+    // .ui над центральной областью; наполняется при открытии блокнота.
+    if (ui->notebookHeaderContainer && ui->notebookHeaderContainer->layout()) {
+        m_notebookHeaderContainer = ui->notebookHeaderContainer;
+        m_notebookHeaderBar = new NotebookHeaderBar(m_notebookHeaderContainer);
+        static_cast<QVBoxLayout *>(m_notebookHeaderContainer->layout())
+            ->addWidget(m_notebookHeaderBar);
+        m_notebookHeaderBar->hide();
+
+        // Третья строка: «Python 3.14.10 · CPU: активен» / «… · GPU: активен
+        // (марка)». Версия Python и устройство — факты о среде; бейдж ядра
+        // оставляет за собой только состояние («Готово», «Выполняется»).
+        m_notebookStatusBar = new NotebookStatusBar(m_notebookHeaderContainer);
+        static_cast<QVBoxLayout *>(m_notebookHeaderContainer->layout())
+            ->addWidget(m_notebookStatusBar);
+        m_notebookStatusBar->hide();
+
+        // Заголовок держит ровно столько места, сколько в нём строк (1, 2 или
+        // 3). Раньше контейнер растягивался по раскладке сетки и под третьей
+        // строкой оставалась пустая полоса — заказчик видел «контейнер с
+        // карточками выше, чем нужно».
+        m_notebookHeaderContainer->setSizePolicy(QSizePolicy::Preferred,
+                                                 QSizePolicy::Maximum);
+        // Пересчитываем высоту при любом изменении состава/размеров строк
+        // (показали третью, сменили шрифт, переехала вкладка). Отдельного
+        // сигнала «раскладка применена» у QLayout нет, а ребёнок при
+        // show()/hide() его не присылает, поэтому пересчёт вызывается из
+        // тех мест, где строки включаются (updateNotebookHeaderHeight).
+        this->updateNotebookHeaderHeight();
+    }
+
     connect(ui->centralStackedWidget, &QStackedWidget::currentChanged, this, [this] (int index) {
         Q_UNUSED(index);
+        this->updateNotebookHeaderVisibility();
         // Отделяем рабочую область от левого дока линией, когда файл не открыт.
         this->updateWorkspaceSeparator();
         // QScreen *primaryScreen = QGuiApplication::primaryScreen();
@@ -2922,6 +2970,20 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
         }
     });
 
+    // ---------------------------------------------------------------------
+    // Поиск ПО ПРОЕКТУ (Ctrl+Shift+F) — вертикальная панель отдельным доком.
+    // Отдельный экшен, а не пункт Ctrl+F: это разные задачи. Ctrl+F ищет в
+    // открытом файле и живёт в search_panel (переезжает внутрь редактора при
+    // сплите), а панель проекта обходит диск в фоновом потоке.
+    // ---------------------------------------------------------------------
+    m_actProjectSearch = new QAction(QStringLiteral("Поиск по проекту…"), this);
+    m_actProjectSearch->setObjectName(QStringLiteral("actionProjectSearch"));
+    m_actProjectSearch->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+F")));
+    m_actProjectSearch->setShortcutContext(Qt::WindowShortcut);
+    connect(m_actProjectSearch, &QAction::triggered, this, [this]() {
+        this->showProjectSearch(this->selectionForProjectSearch());
+    });
+
     // 2. Добавляем созданные пункты в меню "Правка" с разделителями
     editMenu->addAction(actionUndo);
     editMenu->addAction(actionRedo);
@@ -2935,6 +2997,7 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     editMenu->addAction(actionSelectAll);
     editMenu->addSeparator();
     editMenu->addAction(actionSearch);
+    editMenu->addAction(m_actProjectSearch);
 
     QMenu *toolsMenu = customMenuBar->addMenu("Инструменты");
 
@@ -2949,6 +3012,23 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     connect(actionSettings, &QAction::triggered, this, &Neuro_programm::open_settings);
     toolsMenu->addAction(actionSettings);
 
+
+    // Проверка блокнота по схеме Jupyter — по требованию. Автоматически
+    // она идёт при открытии и перед «▶ Запустить всё», но бывает нужен ответ
+    // прямо сейчас — например, перед отправкой файла коллеге.
+    QAction *actCheckNotebook = new QAction("Проверить блокнот (nbformat)", this);
+    actCheckNotebook->setObjectName("actCheckNotebook");
+    actCheckNotebook->setToolTip("Соответствует ли активный .ipynb схеме Jupyter");
+    connect(actCheckNotebook, &QAction::triggered, this, [this]() {
+        if (NotebookWidget *nb = this->activeNotebook()) {
+            nb->checkNbFormatNow();
+            return;
+        }
+        if (this->statusBar())
+            this->statusBar()->showMessage(
+                tr("Проверка блокнота: активный файл — не .ipynb"), 5000);
+    });
+    toolsMenu->addAction(actCheckNotebook);
 
     //Создаем ПОДМЕНЮ для PIP (вместо QAction используем QMenu)
     QMenu *pipSubMenu = new QMenu("Менеджер пакетов PIP", this);
@@ -3021,6 +3101,88 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     helpMenu->addAction(ui->action_help);
     helpMenu->addAction(ui->aboutProgram);
 
+    // ---------------------------------------------------------------------
+    // Поле «Поиск по проекту» у ПРАВОГО края панели файлового меню.
+    //
+    // ВАЖНО, почему не QWidgetAction внутри менюбара: QMenuBar раскладывает
+    // действия по sizeHint и виджету-действию достаётся ~7px — поле
+    // схлопывалось в точку (проверено). QMenuBar вообще не умеет растягивать
+    // детей и игнорирует их minimumWidth.
+    //
+    // Поэтому строка меню перестаёт быть голым QMenuBar: она оборачивается
+    // в контейнер-menuBarRow с QHBoxLayout:
+    //     [ QMenuBar (по содержимому) ][ распорка ][ поле ][ 9px ]
+    // Меню при этом не сжимается (занимает свои ~165px), а поле встаёт к
+    // правому краю. Отступ справа 9px = kRowSideMargin(5) + padding пункта
+    // меню(4): ровно так «Файл» отстоит от ЛЕВОГО края окна — симметрия.
+    // ---------------------------------------------------------------------
+    {
+        m_menuBarRow = new QWidget(topWrapper);
+        m_menuBarRow->setObjectName(QStringLiteral("menuBarRow"));
+        m_menuBarRow->setAttribute(Qt::WA_StyledBackground, false);
+        m_menuBarRow->setFixedHeight(kMenuBarH);
+
+        auto *rowLayout = new QHBoxLayout(m_menuBarRow);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(0);
+
+        // Менюбар — по своему содержимому, растягивается не он, а распорка.
+        customMenuBar->setParent(m_menuBarRow);
+        customMenuBar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        rowLayout->addWidget(customMenuBar);
+        rowLayout->addStretch(1);
+
+        // Обёртка поля. Держатель ровно 20px — по высоте самого поля, поэтому
+        // вертикальные отступы ему НЕ нужны: они отнимали у поля 6px и оно
+        // обрезалось (наблюдали 17px вместо 20). Правый отступ 9px остаётся —
+        // симметрия с левым отступом «Файла».
+        auto *fieldHolder = new QWidget(m_menuBarRow);
+        fieldHolder->setObjectName(QStringLiteral("tabSearchFieldHolder"));
+        auto *fieldLayout = new QHBoxLayout(fieldHolder);
+        fieldLayout->setContentsMargins(0, 0, 9, 0);
+        fieldLayout->setSpacing(0);
+        fieldHolder->setFixedHeight(20);
+
+        m_tabSearchField = new TabSearchField(fieldHolder);
+        fieldLayout->addWidget(m_tabSearchField, 0, Qt::AlignVCenter);
+        rowLayout->addWidget(fieldHolder, 0, Qt::AlignVCenter);
+
+        connect(m_tabSearchField, &TabSearchField::submitRequested, this,
+                [this](const QString &text) {
+            this->showProjectSearch(text);
+        });
+
+        // 2-я кнопка поля: ИИ-чат. Переиспользуем существующий путь —
+        // программно нажимаем кнопку «3. ИИ-Ассистент» в статусбаре. Она
+        // сама переключит IDE в режим 1:1 «редактор | чат», погасит другие
+        // режимы и останется визуально нажатой (единое состояние).
+        connect(m_tabSearchField, &TabSearchField::chatRequested, this, [this]() {
+            if (this->btnAIChat) {
+                this->btnAIChat->setChecked(true);
+            } else {
+                // Кнопки нет (урезанный статусбар) — включаем режим напрямую.
+                this->setIDEInStartMode(false);
+                this->setAiChatSplitActive(true);
+            }
+        });
+
+        // 3-я кнопка поля: «Мне повезёт». Контекст — текст поля; если поле
+        // пустое, showDocs доберёт выделение/слово под курсором.
+        connect(m_tabSearchField, &TabSearchField::docsRequested, this,
+                [this](const QString &text) {
+            this->showDocs(text);
+        });
+    }
+
+#ifndef NDEBUG
+    // Приёмка .py-режима: окно с 20 пунктами чек-листа (tests/codeeditor_baseline.md).
+    // Только debug-сборка: в релизе инструмент не нужен и не должен висеть в меню.
+    helpMenu->addSeparator();
+    QAction *baselineAction = helpMenu->addAction(tr("Приёмка .py-режима…"));
+    connect(baselineAction, &QAction::triggered, this,
+            &Neuro_programm::showPyBaselineChecklist);
+#endif
+
     // 6. Строки верхнего стека собираются одним списком ниже (topRows):
     //    шапка -> линия -> меню -> линия -> панель комбо -> линия.
     // ---- Тонкие линии-разделители ----
@@ -3068,7 +3230,8 @@ Neuro_programm::Neuro_programm(const QString &startupPath, QWidget *parent)
     QList<QWidget *> topRows;
     topRows << ui->customTitleBarPanel
             << makeSeparator(QStringLiteral("titleMenuSeparator"))
-            << customMenuBar;
+            << (m_menuBarRow ? static_cast<QWidget*>(m_menuBarRow)
+                             : static_cast<QWidget*>(customMenuBar));
     if (ui->widget_3) {
         // Нижняя граница панели — отдельный 1px-виджет: в paintEvent самой панели
         // линия ляжет ПОД дочерние комбобоксы (фон панели рисуется первым).
@@ -8111,6 +8274,350 @@ void Neuro_programm::open_project(const QString &path)
     }
 }
 
+#include "projectsearchdock.h"
+#include "projectsearchpanel.h"
+
+void Neuro_programm::setupProjectSearchDock()
+{
+    if (m_projectSearchDock)
+        return;
+
+    m_projectSearchDock = new ProjectSearchDock(this);
+    addDockWidget(Qt::RightDockWidgetArea, m_projectSearchDock);
+
+    // Переход к результату идёт через единую точку: она умеет и обычный
+    // файл, и клетку блокнота, и активную половину сплита.
+    connect(m_projectSearchDock, &ProjectSearchDock::revealRequested,
+            this, [this](const QString &path, int line0, int startCol, int endCol,
+                         const QString &cellId) {
+        this->revealInEditor(path, line0, startCol, endCol, cellId);
+    });
+
+    // Корень проекта — тот же, что у навигатора левой панели. aiProjectRoot()
+    // здесь не годится: это корень самой IDE, а не открытого проекта.
+    const QString root = m_sidebarNavigator ? m_sidebarNavigator->projectRoot() : QString();
+    m_projectSearchDock->setProjectRoot(root);
+
+    // Обратная синхронизация: запрос, набранный в самой панели, подставляем
+    // в поле строки меню — но только если фокус НЕ в этом поле (иначе
+    // setText сбил бы курсор при наборе прямо там).
+    if (m_tabSearchField) {
+        connect(m_projectSearchDock->panel(), &ProjectSearchPanel::queryChanged,
+                this, [this](const QString &text) {
+            if (!m_tabSearchField || m_tabSearchField->hasFocus())
+                return;
+            if (m_tabSearchField->text() == text)
+                return;
+            const QSignalBlocker blocker(m_tabSearchField);
+            m_tabSearchField->setText(text);
+        });
+    }
+
+    m_projectSearchDock->hide();
+}
+
+void Neuro_programm::showProjectSearch(const QString &selectedText)
+{
+    setupProjectSearchDock();
+    if (!m_projectSearchDock)
+        return;
+
+    // Корень мог смениться, пока док был закрыт.
+    const QString root = m_sidebarNavigator ? m_sidebarNavigator->projectRoot() : QString();
+    m_projectSearchDock->setProjectRoot(root);
+
+    m_projectSearchDock->activate(selectedText);
+
+    // Запрос из строки меню пришёл готовым — запускаем его сразу, а не ждём
+    // дебаунс живой печати (пользователь уже нажал Enter).
+    if (!selectedText.trimmed().isEmpty())
+        m_projectSearchDock->setQuery(selectedText);
+}
+
+QString Neuro_programm::selectionForProjectSearch() const
+{
+    // 1. Обычный редактор активной страницы.
+    if (CodeEditor *ed = const_cast<Neuro_programm*>(this)->getCurrentEditor()) {
+        const QString sel = ed->textCursor().selectedText().trimmed();
+        if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator))
+            return sel;
+    }
+
+    // 2. Блокнот: getCurrentEditor() для него возвращает nullptr намеренно,
+    //    активная ячейка достаётся через NotebookWidget.
+    if (QWidget *page = ui->centralStackedWidget ? ui->centralStackedWidget->currentWidget() : nullptr) {
+        if (auto *notebook = page->findChild<NotebookWidget*>()) {
+            if (CodeEditor *ed = notebook->activeEditor()) {
+                const QString sel = ed->textCursor().selectedText().trimmed();
+                if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator))
+                    return sel;
+            }
+        }
+    }
+
+    // 3. Активная половина сплита.
+    if (CodeEditor *ed = const_cast<Neuro_programm*>(this)->getActivePaneEditor()) {
+        const QString sel = ed->textCursor().selectedText().trimmed();
+        if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator))
+            return sel;
+    }
+
+    return QString();
+}
+
+// «Мне повезёт»: открыть документацию по контексту.
+//
+// Приоритет контекста:
+//   1) текст из поля строки меню (пользователь уже что-то набрал);
+//   2) выделение в редакторе;
+//   3) слово (или цепочка вида «np.zeros») под курсором в редакторе.
+//
+// Файл нужен для определения источника (.py / .ipynb / .c / .h) и для
+// разбора импортов (import numpy as np). Дальше — DocsLookup::resolve(),
+// затем DocsDock (встроенный браузер).
+//
+// ГЛАВНОЕ: если контекст взят из РЕДАКТОРА (а не из поля меню), символ
+// уточняется через scripts/fetch_docs.py (jedi). Он отдаёт полное имя
+// («os.path.join», «torch.nn.Linear») и точный адрес страницы. Без него
+// одно имя «os» или «zeros» не различить: оно одинаково в numpy и torch.
+void Neuro_programm::showDocs(const QString &context)
+{
+    // Поле непустого запроса показывает пользователю «я взял этот текст»,
+    // но решающий признак — пришёл ли он из поля меню.
+    QString text = context.trimmed();
+    bool contextFromField = !text.isEmpty();
+    QString filePath;
+    QString fileText;
+    QString qualname;
+    QString hintUrl;
+    bool fromEditor = false;
+
+    // Активный редактор: обычный файл или ячейка блокнота.
+    CodeEditor *ed = getCurrentEditor();
+    if (!ed) {
+        if (QWidget *page = ui->centralStackedWidget
+                                ? ui->centralStackedWidget->currentWidget()
+                                : nullptr) {
+            if (auto *notebook = page->findChild<NotebookWidget*>())
+                ed = notebook->activeEditor();
+        }
+    }
+    if (!ed)
+        ed = getActivePaneEditor();
+
+    if (ed) {
+        filePath = ed->currentFilePath;
+        fileText = ed->toPlainText();
+
+        if (text.isEmpty()) {
+            const QString sel = ed->textCursor().selectedText().trimmed();
+            if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator))
+                text = sel;
+        }
+        // Слово под курсором вместе с цепочкой атрибутов: textUnderCursor()
+        // отдаёт только «zeros», а для определения источника нужно «np.zeros».
+        if (text.isEmpty())
+            text = this->chainUnderCursor(ed);
+
+        fromEditor = true;
+    }
+
+    // Точный паспорт символа. Спрашиваем только когда контекст взят из
+    // редактора (не набран в поле): если пользователь сам ввёл слово, он и
+    // имел его в виду, и подменять запрос ссылкой на чужую строку нельзя.
+    if (fromEditor && !contextFromField && ed && !text.isEmpty()) {
+        const HoverDocsResult docs = this->requestSymbolDocs(ed);
+        if (docs.ok && this->qualnameIsUseful(docs.qualname, text)) {
+            qualname = docs.qualname;
+            hintUrl = docs.url;
+        }
+        // Не помог (комментарий, неизвестный символ, чужое имя) —
+        // молча остаёмся на эвристике DocsLookup.
+    }
+
+    const DocsLookup::Target target =
+        DocsLookup::resolve(text, qualname, hintUrl, filePath, fileText);
+
+    // Док создаётся лениво: пока кнопку не нажали, WebEngine не поднимается.
+    if (!m_docsDock) {
+        m_docsDock = new DocsDock(this);
+        addDockWidget(Qt::RightDockWidgetArea, m_docsDock);
+    }
+
+    if (!target.ok) {
+        // Честный отказ: постороннюю страницу не открываем.
+        m_docsDock->showMessage(target.note);
+        return;
+    }
+    m_docsDock->open(target.url, target.source);
+}
+
+// Цепочка под курсором: «np.zeros», «torch.nn.Linear», «pathlib.Path».
+//
+// Зачем не CodeEditor::textUnderCursor(): он берёт ТОЛЬКО текущее слово, и
+// для `np.zeros(...)` возвращает «zeros». DocsLookup по «zeros» не может
+// понять, NumPy это или torch, поэтому подставлял общую страницу Python —
+// ровно та жалоба, из-за которой этот метод появился.
+//
+// Берём строку целиком, режем по позиции курсора на «левую» и «правую»
+// половины и склеиваем последовательность идентификаторов и точек.
+QString Neuro_programm::chainUnderCursor(CodeEditor *editor) const
+{
+    if (!editor)
+        return QString();
+
+    const QTextCursor cursor = editor->textCursor();
+    const QString line = cursor.block().text();
+    const int pos = qBound(0, cursor.positionInBlock(), line.size());
+
+    static const QRegularExpression kWord(QStringLiteral("[A-Za-z_][A-Za-z0-9_]*"));
+
+    // Левая часть: цепочка, заканчивающаяся на позиции курсора.
+    // Идём назад по «идентификатор [. идентификатор]*».
+    QString left;
+    {
+        int i = pos;
+        // Отход от курсора к началу текущего идентификатора.
+        while (i > 0 && (line.at(i - 1).isLetterOrNumber() || line.at(i - 1) == QLatin1Char('_')))
+            --i;
+        // Курсор прямо на точке или разделителе: слева идентификатора нет.
+        if (i == pos)
+            left.clear();
+        else
+            left = line.mid(i, pos - i);
+        // Продолжаем назад по «.идентификатор».
+        while (i > 1 && line.at(i - 1) == QLatin1Char('.')
+               && i >= 2) {
+            int j = i - 1;
+            while (j > 0 && (line.at(j - 1).isLetterOrNumber() || line.at(j - 1) == QLatin1Char('_')))
+                --j;
+            if (j == i - 1)
+                break;                       // «..» или «.(», не идентификатор
+            left = line.mid(j, i - j) + left;
+            i = j;
+        }
+    }
+
+    // Правая часть: если курсор стоит в начале цепочки или на точке,
+    // добираем «.идентификатор» справа (курсор на «np» в «np.zeros»).
+    QString right;
+    {
+        int i = pos;
+        // Пропускаем остаток текущего идентификатора.
+        while (i < line.size() && (line.at(i).isLetterOrNumber() || line.at(i) == QLatin1Char('_')))
+            ++i;
+        while (i < line.size() && line.at(i) == QLatin1Char('.')) {
+            int j = i + 1;
+            while (j < line.size() && (line.at(j).isLetterOrNumber() || line.at(j) == QLatin1Char('_')))
+                ++j;
+            if (j == i + 1)
+                break;                       // «.» без имени — конец цепочки
+            right = line.mid(i, j - i) + right;
+            i = j;
+        }
+    }
+
+    QString chain = left + right;
+    if (chain.isEmpty())
+        return QString();
+
+    // Санитизация: только идентификаторы через точки.
+    if (!kWord.match(chain).hasMatch())
+        return QString();
+    return chain;
+}
+
+// Отсев «полезного» паспорта символа.
+//
+// jedi отвечает не только для библиотек: на локальной переменной он отдаёт
+// «scripts.app_hybrid.session», а на комментарии/пустой строке — просто
+// ничего. Такой паспорт не должен перебивать эвристику по слову, иначе в
+// доке окажется пустая ссылка. Признак библиотечного символа: полное имя
+// НЕЗАВИСИМО от проекта и упоминает библиотеку, которую мы знаем.
+bool Neuro_programm::qualnameIsUseful(const QString &qualname, const QString &word) const
+{
+    if (qualname.isEmpty() || word.isEmpty())
+        return false;
+
+    // Локальное имя проекта: jedi строит его как «<пакет>.<модуль>.<имя>»
+    // и оно содержит имя текущего файла без расширения. Ссылки на
+    // документацию у него быть не может.
+    static const QStringList kLocalRoots = {
+        QStringLiteral("scripts"), QStringLiteral("notebooks"),
+        QStringLiteral("tests"),   QStringLiteral("src"),
+    };
+    const QString root = qualname.section(QLatin1Char('.'), 0, 0);
+    if (kLocalRoots.contains(root))
+        return false;
+
+    // Слово-комментарий («Настройка») к библиотекам не относится.
+    if (!word.at(0).isLetter() && word.at(0) != QLatin1Char('_'))
+        return false;
+
+    return true;
+}
+
+// Паспорт символа для 🎲: scripts/fetch_docs.py через интерпретатор проекта.
+// Тот же скрипт кормит карточку-подсказку (hover), но здесь важен не текст
+// документации, а ДВА поля ответа: полное имя символа (qualname) и ссылка
+// на его страницу (source.url). Синхронно, с коротким ожиданием: клик по 🎲
+// требует немедленного результата.
+Neuro_programm::HoverDocsResult
+Neuro_programm::requestSymbolDocs(CodeEditor *editor) const
+{
+    HoverDocsResult result;
+    if (!editor)
+        return result;
+
+    const QString python = const_cast<Neuro_programm*>(this)->pythonInterpreterPath();
+    if (python.isEmpty())
+        return result;
+
+    static const QString scriptPath = QStringLiteral(PROJECT_SCRIPTS_DIR "/fetch_docs.py");
+    const QTextCursor cursor = editor->textCursor();
+
+    QJsonObject req;
+    req["path"] = editor->currentFilePath;
+    req["line"] = cursor.blockNumber();
+    req["character"] = cursor.positionInBlock();
+
+    QProcess proc;
+    proc.setProcessChannelMode(QProcess::SeparateChannels);
+    proc.start(python, {scriptPath});
+    if (!proc.waitForStarted(2000))
+        return result;
+
+    proc.write(QJsonDocument(req).toJson(QJsonDocument::Compact));
+    proc.closeWriteChannel();
+
+    // 3 секунды: первый запуск тянет jedi + пакеты (numpy/torch) и может
+    // быть медленным на холодном кэше. Дальше — честно работаем без него.
+    if (!proc.waitForFinished(3000)) {
+        proc.kill();
+        proc.waitForFinished(500);
+        return result;
+    }
+
+    const QByteArray out = proc.readAllStandardOutput().trimmed();
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0)
+        return result;
+
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(out, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject())
+        return result;
+
+    const QJsonObject o = doc.object();
+    if (!o.value(QStringLiteral("ok")).toBool())
+        return result;
+
+    result.ok = true;
+    result.qualname = o.value(QStringLiteral("qualname")).toString();
+    result.url = o.value(QStringLiteral("source")).toObject()
+                    .value(QStringLiteral("url")).toString();
+    return result;
+}
+
 void Neuro_programm::setupSidebarNavigator()
 {
     if (!ui->treeView || !ui->sidebarNavigatorCombo) return;
@@ -8206,6 +8713,11 @@ void Neuro_programm::setupSidebarNavigator()
 
 void Neuro_programm::onProjectContextChanged(const QString &root)
 {
+    // Док поиска по проекту, если он уже создан, обязан узнать о смене корня:
+    // иначе после «Открыть проект» поиск продолжал бы ходить по старой папке.
+    if (m_projectSearchDock)
+        m_projectSearchDock->setProjectRoot(root);
+
     if (!m_sidebarNavigator) return;
 
     // Если проект закрыт — сбрасываем контекст, но оставляем комбобокс доступным
@@ -8225,29 +8737,36 @@ void Neuro_programm::onProjectContextChanged(const QString &root)
 
 void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
 {
-    // 1. ИЗВЛЕКАЕМ АБСОЛЮТНЫЙ ПУТЬ К ФАЙЛУ ИЗ МОДЕЛИ ДЕРЕВА
-    if (!index.isValid()) return;
+    // Двойной клик в дереве проекта — только «какой файл», а «чем открывать»
+    // решает ЕДИНЫЙ маршрутизатор openNewFileInEditor. Раньше здесь лежала
+    // своя копия сборки текстового редактора (чтение файла, страница,
+    // CodeEditor с миникартой, комбобокс, список открытых). Из-за этой копии
+    // двойной клик по .ipynb открывал JSON как текст: в копии не было веток
+    // ни для блокнотов, ни для requirements.txt.
+    //
+    // Правило на будущее: новый тип файла добавляется ОДИН раз — в
+    // openNewFileInEditor, — и сразу работает во всех точках входа.
+    if (!index.isValid())
+        return;
 
     // Если в treeView активен другой режим навигатора (git/fs/тесты/документы),
     // не пытаемся интерпретировать индекс как путь в projectProxyModel.
-    if (m_sidebarNavigator && m_sidebarNavigator->mode() != SidebarMode::Projects) {
+    if (m_sidebarNavigator && m_sidebarNavigator->mode() != SidebarMode::Projects)
         return;
-    }
-    QModelIndex sourceIndex;
-    if (this->projectProxyModel != nullptr) {
-        sourceIndex = this->projectProxyModel->mapToSource(index);
-    } else {
-        sourceIndex = index;
-    }
-    QString filePath;
-    if (sourceIndex.isValid() && projectModel != nullptr) {
-        filePath = projectModel->fileInfo(sourceIndex).absoluteFilePath();
-    } else {
-        filePath = currentOpenProjectPath;
-    }
-    QFileInfo checkInfo(filePath);
 
-    // СИНХРОННЫЙ ГВАРД ПАПОК: Если это каталог — сбрасываем UI к чистому состоянию ТЗ
+    const QModelIndex sourceIndex = this->projectProxyModel
+                                        ? this->projectProxyModel->mapToSource(index)
+                                        : index;
+
+    QString filePath;
+    if (sourceIndex.isValid() && projectModel)
+        filePath = projectModel->fileInfo(sourceIndex).absoluteFilePath();
+    else
+        filePath = currentOpenProjectPath;
+
+    const QFileInfo checkInfo(filePath);
+
+    // Клик по каталогу: сбрасываем UI к исходному состоянию, как и раньше.
     if (!checkInfo.exists() || checkInfo.isDir()) {
         if (ui->fileComboBox) {
             ui->fileComboBox->blockSignals(true);
@@ -8256,308 +8775,15 @@ void Neuro_programm::onFileDoubleClicked(const QModelIndex &index)
             ui->fileComboBox->setCurrentIndex(0);
             ui->fileComboBox->blockSignals(false);
         }
-        if (ui->openFilesListWidget) ui->openFilesListWidget->clear();
-        if (ui->btnCloseFile) ui->btnCloseFile->setEnabled(false);
+        if (ui->openFilesListWidget)
+            ui->openFilesListWidget->clear();
+        if (ui->btnCloseFile)
+            ui->btnCloseFile->setEnabled(false);
         this->m_isOpeningFile = false;
         return;
     }
 
-    this->m_isOpeningFile = true;
-    QString fileName = checkInfo.fileName();
-
-    // Стираем стартовый плейсхолдер перед вставкой первого реального файла
-    if (ui->fileComboBox && ui->fileComboBox->count() == 1 && ui->fileComboBox->itemData(0).toInt() == -1) {
-        ui->fileComboBox->clear();
-    }
-
-    // Блок обработки requirements.txt
-    if (fileName.toLower() == "requirements.txt") {
-        if (!m_pipPage) {
-            QString venvPath = QDir(currentOpenProjectPath).filePath("venv");
-            m_pipPage = new PipManagerPage(venvPath, filePath, this);
-            ui->centralStackedWidget->addWidget(m_pipPage);
-        }
-        int pageIdx = ui->centralStackedWidget->indexOf(m_pipPage);
-        ui->centralStackedWidget->setCurrentWidget(m_pipPage);
-        m_pipPage->loadPipData();
-
-        if (ui->fileComboBox) {
-            int comboIdx = ui->fileComboBox->findData(filePath);
-            if (comboIdx == -1) comboIdx = ui->fileComboBox->findText(fileName);
-            if (comboIdx == -1) {
-                ui->fileComboBox->addItem(fileName, filePath);
-                ui->fileComboBox->setCurrentIndex(ui->fileComboBox->count() - 1);
-            } else {
-                ui->fileComboBox->setCurrentIndex(comboIdx);
-            }
-        }
-
-        if (ui->openFilesListWidget) {
-            QListWidgetItem *foundItem = nullptr;
-            for (int i = 0; i < ui->openFilesListWidget->count(); ++i) {
-                QListWidgetItem *it = ui->openFilesListWidget->item(i);
-                if (it && (it->data(Qt::UserRole).toString() == filePath || it->text() == fileName)) {
-                    foundItem = it;
-                    break;
-                }
-            }
-            if (!foundItem) {
-                QListWidgetItem* item = new QListWidgetItem(fileName, ui->openFilesListWidget);
-                item->setData(Qt::UserRole, filePath);
-                ui->openFilesListWidget->setCurrentItem(item);
-            } else {
-                ui->openFilesListWidget->setCurrentItem(foundItem);
-            }
-        }
-
-        if (ui->btnCloseFile) ui->btnCloseFile->setEnabled(true);
-        updateCustomTitle(fileName);
-        this->m_isOpeningFile = false;
-        return;
-    }
-
-    // ОТКРЫТИЕ ОБЫЧНОГО Python ФАЙЛА (МГНОВЕННОЕ ЧТЕНИЕ, БЕЗ ВЫДЕРЖКИ)
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        this->m_isOpeningFile = false;
-        return;
-    }
-    QString fileContent = QString::fromUtf8(file.readAll());
-    file.close();
-
-    // Проверяем, не открыт ли документ уже в соседней вкладке центрального стэка
-    for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
-        QWidget *page = ui->centralStackedWidget->widget(i);
-        if (page && page->objectName() == filePath) {
-            ui->centralStackedWidget->setCurrentWidget(page);
-            this->updateCursorPositionIndicator();
-            CodeEditor *existingEditor = page->findChild<CodeEditor*>();
-            if (existingEditor) {
-                this->updateFunctionNavigator(existingEditor);
-                existingEditor->setFocus();
-                // Заставляем pylsp сразу актуализировать диагностику при переходе
-                this->sendLspDidOpenForFile(filePath, existingEditor->toPlainText());
-            }            if (existingEditor) this->updateFunctionNavigator(existingEditor);
-
-            // Синхронизируем комбобокс и список открытых окон
-            if (ui->fileComboBox) {
-                int comboIdx = ui->fileComboBox->findData(filePath);
-                if (comboIdx == -1) comboIdx = ui->fileComboBox->findText(fileName);
-                if (comboIdx != -1) ui->fileComboBox->setCurrentIndex(comboIdx);
-            }
-            if (ui->openFilesListWidget) {
-                for (int j = 0; j < ui->openFilesListWidget->count(); ++j) {
-                    QListWidgetItem *it = ui->openFilesListWidget->item(j);
-                    if (it && (it->data(Qt::UserRole).toString() == filePath || it->text().startsWith(fileName))) {
-                        ui->openFilesListWidget->setCurrentItem(it);
-                        break;
-                    }
-                }
-            }
-            if (ui->btnCloseFile) ui->btnCloseFile->setEnabled(true);
-            this->m_isOpeningFile = false;
-            return;
-        }
-    }
-
-    this->setIDEInStartMode(false);
-    QWidget *newPage = new QWidget(ui->centralStackedWidget);
-    newPage->setObjectName(filePath);
-    newPage->setMinimumSize(0, 0);
-    newPage->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-
-    QVBoxLayout *layout = new QVBoxLayout(newPage);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(0);
-
-    CodeEditor *editor = nullptr;
-    MinimapArea *minimap = nullptr;
-    QWidget *editorContainer = CodeEditor::createEditorWithMinimap(newPage, editor, minimap);
-    if (layout && editorContainer) {
-        editorContainer->setMinimumSize(0, 0);
-        editorContainer->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-        layout->addWidget(editorContainer);
-    }
-
-    if (editor) {
-        editor->setMinimumSize(0, 0);
-    }
-    if (minimap) {
-        minimap->setMinimumSize(0, 0);
-    }
-
-    if (editor) {
-        editor->currentFilePath = filePath;
-        editor->setObjectName(filePath);
-        editor->isLspFreeze = false;
-
-        QFont codeFont("JetBrains Mono", 11); // Единый размер в pointSize (10-11 pt)
-        codeFont.setStyleHint(QFont::Monospace);
-        codeFont.setFixedPitch(true);
-        editor->setFont(codeFont);
-        editor->setLineWrapMode(QPlainTextEdit::NoWrap);
-        editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-
-        // CodeEditor уже создал PythonHighlighter в конструкторе (m_highlighter).
-        // Второй QSyntaxHighlighter на том же QTextDocument затирает форматы первого,
-        // из-за чего пропадает подсветка def/class. Переиспользуем существующий.
-        PythonHighlighter *highlighter = editor->document()
-                                             ? editor->document()->findChild<PythonHighlighter*>()
-                                             : nullptr;
-        if (!highlighter && editor->document()) {
-            highlighter = new PythonHighlighter(editor->document());
-        }
-        editor->setProperty("jedi_highlighter", QVariant::fromValue(highlighter));
-        if (highlighter) highlighter->rehighlight();
-
-        // Отключаем старые коннекты
-        disconnect(editor, nullptr, this, nullptr);
-        this->attachOverviewScrollBar(editor);
-
-        // Миникарта в однопанельном режиме видна сразу при открытии файла.
-        if (!(this->btnSplitScreen && this->btnSplitScreen->isChecked())) {
-            editor->setMinimapEnabled(this->btnMinimapToggle ? this->btnMinimapToggle->isChecked() : true);
-        } else {
-            editor->setMinimapEnabled(false);
-        }
-
-        // 1. Блокируем сигналы редактора И документа на время начитки текста
-        editor->blockSignals(true);
-        if (editor->document()) {
-            editor->document()->blockSignals(true);
-        }
-
-        editor->setPlainText(fileContent);
-
-            // Принудительно запускаем переразбор стилей подсветки
-            if (highlighter) {
-                highlighter->rehighlight();
-            }
-        // 2. ГАРАНТИЯ ЧИСТОГО СТАРТА: сбрасываем признак модификации документа в false!
-        if (editor->document()) {
-            editor->document()->setModified(false);
-            editor->document()->blockSignals(false);
-        }
-        editor->blockSignals(false);
-
-        // Загрузка шла при заблокированных сигналах: пересчитываем данные
-        // сворачивания явно, иначе маркеры [+]/[-] не построены.
-        editor->updateFoldingData();
-
-        // 3. Подключаем стандартные слоты
-        connect(editor, &CodeEditor::textChanged, this, &Neuro_programm::onCurrentFileTextChanged);
-        // Навигатор по функциям пересобирается с дебаунсом — чтобы новая def/class появилась в списке
-        connect(editor, &CodeEditor::textChanged, this, [this]() {
-            if (this->m_symbolsDebounce) this->m_symbolsDebounce->start();
-        });
-        //this->updateFunctionNavigator(editor);
-        connect(editor, &CodeEditor::cursorPositionChanged, this, &Neuro_programm::updateCursorPositionIndicator);
-
-        // 4. ПОДПИСКА НА РЕАЛЬНОЕ ИЗМЕНЕНИЕ:
-        // Сигнал modificationChanged(bool) в Qt срабатывает ТОЛЬКО тогда,
-        // когда пользователь вводит текст (true) или нажимает Ctrl+Z до исходного состояния (false).
-        if (editor->document()) {
-            connect(editor->document(), &QTextDocument::modificationChanged, this, [this, filePath](bool modified) {
-                if (this->docMgr) {
-                    this->docMgr->handleDocumentModificationChanged(filePath, modified);
-                    // [*] в шапке — только если изменён документ активной панели
-                    if (getActivePaneFilePath() == filePath) {
-                        this->setWindowModified(modified);
-                    }
-                } else {
-                    this->setWindowModified(modified);
-                }
-            });
-        }
-    }
-
-    // ДОБАВЛЯЕМ СТРАНИЦУ В ЦЕНТРАЛЬНЫЙ СТЭК
-        int newPageIndex = ui->centralStackedWidget->addWidget(newPage);
-        ui->centralStackedWidget->setCurrentIndex(newPageIndex);
-
-        // Окно уже развёрнуто из main.cpp/showMaximized(). Повторный showMaximized()
-        // посреди стартовой инициализации заставляет KWin заново применять максимум
-        // и даёт видимый флаттер: окно «сжимается» влево, справа появляется полоса
-        // рабочего стола. Поэтому здесь геометрию/состояние окна не трогаем.
-        // Сброс максимальной высоты (setMaximumHeight(QWIDGETSIZE_MAX)) также убран:
-        // он ломал нативный максимум и приводил к «подпрыгиванию» окна.
-        this->applyScreenWidthGuard();
-
-    // 5. Регистрируем в комбобоксе СТРОГО БЕЗ ЗВЁЗДОЧКИ
-    if (ui->fileComboBox) {
-        ui->fileComboBox->blockSignals(true);
-        int existingIdx = ui->fileComboBox->findData(filePath);
-        if (existingIdx == -1) {
-            ui->fileComboBox->addItem(fileName, filePath);
-            ui->fileComboBox->setCurrentIndex(ui->fileComboBox->count() - 1);
-        } else {
-            ui->fileComboBox->setItemText(existingIdx, fileName); // гарантируем чистое имя
-            ui->fileComboBox->setCurrentIndex(existingIdx);
-        }
-        ui->fileComboBox->blockSignals(false);
-    }
-
-    // 6. Регистрируем в нижнем списке СТРОГО БЕЗ ЗВЁЗДОЧКИ
-    if (ui->openFilesListWidget) {
-        ui->openFilesListWidget->blockSignals(true);
-        QListWidgetItem *existingItem = nullptr;
-        for (int i = 0; i < ui->openFilesListWidget->count(); ++i) {
-            QListWidgetItem *it = ui->openFilesListWidget->item(i);
-            if (it && it->data(Qt::UserRole).toString() == filePath) {
-                existingItem = it;
-                break;
-            }
-        }
-        if (!existingItem) {
-            QListWidgetItem* item = new QListWidgetItem(fileName, ui->openFilesListWidget);
-            item->setData(Qt::UserRole, filePath);
-            ui->openFilesListWidget->setCurrentItem(item);
-        } else {
-            existingItem->setText(fileName); // гарантируем чистое имя
-            ui->openFilesListWidget->setCurrentItem(existingItem);
-        }
-        ui->openFilesListWidget->blockSignals(false);
-    }
-
-    if (ui->btnCloseFile) ui->btnCloseFile->setEnabled(true);
-    this->updateCursorPositionIndicator();
-    if (editor) {
-        editor->setFocus();
-        editor->sendLspDidOpen();
-    }
-
-    // Отправляем нотификацию на сервер pylsp
-    this->sendLspDidOpenForFile(filePath, fileContent);
-
-    if (editor) {
-        editor->viewport()->update();
-    }
-
-    if (ui->openFilesContainer && ui->leftVerticalSplitter) {
-        ui->openFilesContainer->setVisible(true);
-        ui->leftVerticalSplitter->setSizes(QList<int>({ui->leftVerticalSplitter->height() - 180, 180}));
-    }
-
-    //this->applyGlobalFonts();
-
-    // 7. Сбрасываем флаг окна и принудительно обновляем заголовок как чистый
-    // 7. Сбрасываем флаг окна и принудительно обновляем заголовок как чистый
-    this->setWindowModified(false);
-    if (this->docMgr) {
-        this->docMgr->handleDocumentModificationChanged(filePath, false);
-        this->docMgr->updateUiTitles(filePath); // <-- ОБЯЗАТЕЛЬНО: формирует имя_файла (папка@процесс) [проект]
-    } else {
-        updateCustomTitle(fileName);
-    }
-
-    this->m_isOpeningFile = false;
-
-    // ЖЕЛЕЗНЫЙ NULLPTR-GUARD ТАБЛИЦ СЕССИЙ
-    if (this->sessionTable != nullptr) {
-        this->sessionTable->setProjectPath(this->currentOpenProjectPath);
-    }
-
-    updateSplitButtonActivity();
+    this->openNewFileInEditor(filePath);
 }
 
 void Neuro_programm::onCloseCurrentFileClicked()
@@ -9882,6 +10108,36 @@ void Neuro_programm::openRecentProject()
 
 void Neuro_programm::saveCurrentActiveFile()
 {
+    // 0. Активный документ — блокнот Jupyter: текстового редактора у него
+    //    нет, сохраняем через модель NotebookDocument (запись атомарная,
+    //    через QSaveFile внутри NotebookWidget::save()).
+    if (this->activeNotebook()) {
+        NotebookWidget *nb = this->activeNotebook();
+        // Блокнот, набранный в сессии, ещё не имеет пути: без него QSaveFile
+        // не откроется, поэтому сразу уходим в «Сохранить как».
+        if (nb->filePath().trimmed().isEmpty()) {
+            saveNotebookAs(nb);
+            return;
+        }
+        if (nb->save()) {
+            if (this->docMgr)
+                this->docMgr->clearModifiedState(nb->filePath());
+            this->setWindowModified(false);
+            if (this->statusBar()) {
+                this->statusBar()->showMessage(
+                    tr("Блокнот %1 успешно сохранен")
+                        .arg(QFileInfo(nb->filePath()).fileName()), 3000);
+            }
+        } else {
+            // Ошибку нельзя глотать в статусбар: пользователь должен знать,
+            // что файл на диске не обновился.
+            QMessageBox::warning(this, tr("Сохранение блокнота"),
+                                 tr("Не удалось сохранить %1\n\n%2")
+                                     .arg(nb->filePath(), nb->lastError()));
+        }
+        return;
+    }
+
     // 1. Редактор АКТИВНОЙ панели: правая половина сплита либо текущая страница стека
     CodeEditor *editor = getActivePaneEditor();
     if (!editor) return;
@@ -9982,6 +10238,12 @@ void Neuro_programm::saveAllProjectChanges()
             QWidget *pageWidget = ui->centralStackedWidget->widget(i);
             if (!pageWidget) continue;
 
+            // Блокнотная страница содержит N CodeEditor'ов (по одному на
+            // ячейку) — saveEditorToDisk записал бы в .ipynb исходник
+            // ПЕРВОЙ ячейки. Блокноты обрабатываются отдельно, ниже (Б.1b).
+            if (pageWidget->findChild<NotebookWidget *>())
+                continue;
+
             CodeEditor *editor = pageWidget->findChild<CodeEditor*>();
             if (!editor) continue;
 
@@ -9996,6 +10258,29 @@ void Neuro_programm::saveAllProjectChanges()
                     this->docMgr->clearModifiedState(filePath); // гасим "*" в списке и комбобоксе
                 }
                 this->validatePythonSyntax(filePath);
+            }
+        }
+    }
+
+    // Б.1b. Все открытые блокноты (.ipynb). Сохраняются через
+    // NotebookWidget::save(), а не как текст: он применяет настройку
+    // «Сохранять выводы» и пишет атомарно через QSaveFile.
+    if (ui && ui->centralStackedWidget) {
+        for (int i = 2; i < ui->centralStackedWidget->count(); ++i) {
+            QWidget *pageWidget = ui->centralStackedWidget->widget(i);
+            if (!pageWidget) continue;
+            for (NotebookWidget *nb : pageWidget->findChildren<NotebookWidget *>()) {
+                if (!nb || !nb->isModified())
+                    continue;
+                if (nb->save()) {
+                    ++savedFilesCount;
+                    if (this->docMgr) {
+                        this->docMgr->clearModifiedState(nb->filePath()); // гасим "*"
+                    }
+                } else {
+                    qCritical() << "[СОХРАНИТЬ ВСЁ] Не удалось сохранить блокнот:"
+                                << nb->filePath() << nb->lastError();
+                }
             }
         }
     }
@@ -10064,6 +10349,13 @@ void Neuro_programm::onCloseProjectClicked()
 
     if (this->isWindowModified() || (activeEditor && activeEditor->document() && activeEditor->document()->isModified())) {
         hasUnsavedChanges = true;
+    }
+    // Блокнот ведёт собственный флаг изменений (NotebookDocument), у него
+    // нет CodeEditor на странице. Проверяем ВСЕ открытые блокноты, не только
+    // активный: закрываем проект целиком.
+    for (NotebookWidget *nb : findChildren<NotebookWidget *>()) {
+        if (nb && nb->isModified())
+            hasUnsavedChanges = true;
     }
 
     if (hasUnsavedChanges) {
@@ -10749,9 +11041,31 @@ void Neuro_programm::readLspResponse()
                 continue;
             }
 
+            // =================================================================
+            // ПЕРЕХВАТ: диагностика для overlay-файла ячейки блокнота.
+            // Строки таких файлов — «замороженный контекст + код ячейки»;
+            // стандартный путь с m_diagnosticsCache и редакторами сплита
+            // не умеет раскладывать их по ячейкам. Мост делает это сам и
+            // эмитит cellDiagnosticsReady/cellVerdictChanged (NotebookWidget
+            // подсвечивает нужную ячейку). Обычные .py-файлы идут ниже, как
+            // раньше — поведение не меняется.
+            // =================================================================
+            if (this->m_notebookLspBridge
+                && this->m_notebookLspBridge->handlePublishDiagnostics(diagUri, diagnostics)) {
+                continue;
+            }
+
             QString canonicalDiagPath = QFileInfo(diagFilePath).canonicalFilePath();
             if (canonicalDiagPath.isEmpty()) {
                 canonicalDiagPath = diagFilePath;
+            }
+
+            // 0. Файла-оверлея ячейки мог не «поймать» живой мост (например,
+            //    ноутбук закрыли). Исключаем такие пути из обычного кэша по
+            //    префиксу кэша NotebookLspBridge, чтобы не засорять статусбар.
+            if (NotebookLspBridge::isOverlayPath(canonicalDiagPath)
+                || NotebookLspBridge::isOverlayPath(diagFilePath)) {
+                continue;
             }
 
             // 1. Собираем данные диагностики в единый кэш для этого файла
@@ -12022,7 +12336,11 @@ void Neuro_programm::applyGlobalFonts()
                         objName != "btnAIChat"   && className != "QStatusBar" &&
                         className != "QMenuBar"  && objName != "widget_3" &&
                         objName != "leftSideBarContainer" &&
-                        objName != "leftSidebarSeparator")
+                        objName != "leftSidebarSeparator" &&
+                        // Поле поиска в строке меню: свой QSS (полукруглая
+                        // рамка + отступы) задаётся в TabSearchField и не
+                        // должно затираться этой зачисткой.
+                        objName != "tabSearchField")
                 {
                     widget->setStyleSheet("");
                 }
@@ -13705,6 +14023,54 @@ void Neuro_programm::triggerEditAction()
     }
 }
 
+void Neuro_programm::showPyBaselineChecklist()
+{
+    // Файл приёмки: активная .py-вкладка, иначе тестовый образец.
+    QString path;
+    if (CodeEditor *ed = getCurrentEditor()) {
+        path = ed->currentFilePath.trimmed();
+        if (path.isEmpty())
+            path = ed->objectName();
+    }
+    if (path.isEmpty() || !path.endsWith(QLatin1String(".py"))) {
+        // Корень проекта определяется так же, как в main.cpp: поднимаемся от
+        // каталога сборки/запуска до CMakeLists.txt.
+        QDir dir(QCoreApplication::applicationDirPath());
+        while (!dir.exists(QStringLiteral("CMakeLists.txt")) && dir.cdUp()) {}
+        path = dir.absoluteFilePath(QStringLiteral("tests/data/baseline_sample.py"));
+    }
+
+    auto *dlg = new BaselineChecklist(path, this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+
+    // Пункт 6: вставить заведомо сломанную строку прямо в открытый файл,
+    // чтобы диагностика пришла в ту же вкладку (без переоткрытия).
+    connect(dlg, &BaselineChecklist::injectBrokenImportRequested, this,
+            [this](const QString &target) {
+                CodeEditor *editor = getCurrentEditor();
+                if (!editor || editor->objectName() != target)
+                    editor = nullptr;
+                if (!editor) {
+                    openFileForDiagnostics(target);
+                    editor = getCurrentEditor();
+                }
+                if (!editor)
+                    return;
+                QTextCursor cur = editor->textCursor();
+                cur.movePosition(QTextCursor::End);
+                cur.insertText(QStringLiteral("\nimport\n"));
+                editor->setTextCursor(cur);
+            });
+
+    connect(dlg, &BaselineChecklist::reopenFileRequested, this,
+            [this](const QString &target) {
+                openNewFileInEditor(target);
+                sendLspDidOpenForFile(target, QString());
+            });
+
+    dlg->show();
+}
+
 void Neuro_programm::openFileForDiagnostics(const QString &path)
 {
     if (path.isEmpty()) return;
@@ -13717,6 +14083,47 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
     if (absoluteFilePath.isEmpty()) return;
 
     QString fileName = QFileInfo(absoluteFilePath).fileName();
+
+    // ШАГ 0: requirementы открываются менеджером пакетов, а не текстом.
+    // Ветка живёт ЗДЕСЬ, а не в каждом обработчике: иначе двойной клик,
+    // меню «Открыть», список документов расходятся по поведению.
+    if (kindOfFile(absoluteFilePath) == FileKind::Kind::Requirements) {
+        if (!m_pipPage) {
+            const QString venvPath = QDir(currentOpenProjectPath).filePath("venv");
+            m_pipPage = new PipManagerPage(venvPath, absoluteFilePath, this);
+            ui->centralStackedWidget->addWidget(m_pipPage);
+            m_pipPage->setObjectName(absoluteFilePath);
+        }
+        ui->centralStackedWidget->setCurrentWidget(m_pipPage);
+        m_pipPage->loadPipData();
+
+        if (ui->fileComboBox) {
+            int comboIdx = ui->fileComboBox->findData(absoluteFilePath);
+            if (comboIdx == -1) comboIdx = ui->fileComboBox->findText(fileName);
+            if (comboIdx == -1) {
+                ui->fileComboBox->addItem(fileName, absoluteFilePath);
+                comboIdx = ui->fileComboBox->count() - 1;
+            }
+            ui->fileComboBox->setCurrentIndex(comboIdx);
+        }
+        if (ui->openFilesListWidget) {
+            QListWidgetItem *found = nullptr;
+            for (int i = 0; i < ui->openFilesListWidget->count(); ++i) {
+                QListWidgetItem *it = ui->openFilesListWidget->item(i);
+                if (it && it->data(Qt::UserRole).toString() == absoluteFilePath) {
+                    found = it;
+                    break;
+                }
+            }
+            if (!found)
+                found = new QListWidgetItem(fileName, ui->openFilesListWidget);
+            found->setData(Qt::UserRole, absoluteFilePath);
+            ui->openFilesListWidget->setCurrentItem(found);
+        }
+        if (ui->btnCloseFile) ui->btnCloseFile->setEnabled(true);
+        updateCustomTitle(fileName);
+        return;
+    }
 
     // ШАГ 1: Проверка, не открыт ли файл уже в интерфейсе
     for (int i = 0; i < ui->centralStackedWidget->count(); ++i) {
@@ -13747,6 +14154,16 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
             }
             return;
         }
+    }
+
+    // ШАГ 1.5: Блокнот Jupyter (.ipynb) открывается своим редактором
+    // (NotebookWidget), а не текстовым CodeEditor. Ветка стоит ДО чтения
+    // файла как текста: JSON-исходник в CodeEditor бессмысленен. Всё, что
+    // делается после (комбобокс, список открытых, заголовок), выполняется
+    // внутри openNotebookInEditor по тем же правилам.
+    if (kindOfFile(absoluteFilePath) == FileKind::Kind::Notebook) {
+        this->openNotebookInEditor(absoluteFilePath);
+        return;
     }
 
     // ШАГ 2: Чтение содержимого файла с диска
@@ -14011,6 +14428,359 @@ void Neuro_programm::openNewFileInEditor(const QString &absoluteFilePath)
     // ШАГ 8: Регистрация открытого документа на сервере LSP
     this->sendLspDidOpenForFile(absoluteFilePath, fileContent);
 }
+
+// =========================================================================
+// Общий двухстрочный заголовок IDE (макет 2.png)
+//
+// Строка 1 — NotebookToolbar активного блокнота (ядро, undo/redo,
+// «Отображение»/«Тесты», «Запустить всё»/«Стоп»). Строка 2 —
+// NotebookHeaderBar («+ Ячейка», имя ячейки, счётчики ошибок, «Диагностика»).
+//
+// Панели физически живут в главном окне (notebookHeaderContainer), поэтому
+// при переключении блокнотов их не пересоздаём, а перевешиваем подключения.
+// =========================================================================
+void Neuro_programm::attachNotebookHeader()
+{
+    if (!m_notebookHeaderContainer)
+        return;
+
+    NotebookWidget *notebook = this->activeNotebook();
+    if (notebook == m_attachedNotebook)
+        return;
+
+    // Снять прежний тулбар из контейнера: он остаётся живым внутри блокнота
+    // (там держатся все подключения сигналов).
+    if (m_attachedNotebook) {
+        if (NotebookToolbar *oldToolbar = m_attachedNotebook->releaseToolbar()) {
+            m_notebookHeaderContainer->layout()->removeWidget(oldToolbar);
+            oldToolbar->setParent(m_attachedNotebook);
+            oldToolbar->hide();
+        }
+    }
+    m_attachedNotebook = notebook;
+
+    auto *box = static_cast<QVBoxLayout *>(m_notebookHeaderContainer->layout());
+    if (notebook) {
+        if (NotebookToolbar *toolbar = notebook->releaseToolbar()) {
+            toolbar->setParent(m_notebookHeaderContainer);
+            box->insertWidget(0, toolbar);
+            toolbar->show();
+        }
+        // Версия Python берётся из интерпретатора ЭТОГО блокнота: у разных
+        // проектов он разный, и «Python 3» ничего не говорило.
+        if (m_notebookStatusBar) {
+            m_notebookStatusBar->setPythonPath(this->pythonInterpreterPath());
+            m_notebookStatusBar->show();
+            // Третья строка только что добавилась — заголовок подрос на её
+            // высоту. Без этого пересчёта строка обрезалась бы.
+            this->updateNotebookHeaderHeight();
+        }
+    }
+
+    // Подключения панели к прежнему блокноту снимаем явно: без этого при
+    // возврате на старую вкладку работали бы два обработчика (вставка ячейки
+    // и фильтр срабатывали бы дважды). UniqueConnection тут не помощник —
+    // с лямбдой Qt его не поддерживает.
+    while (m_headerBarConnections.size() > 0) {
+        const QMetaObject::Connection c = m_headerBarConnections.takeLast();
+        QObject::disconnect(c);
+    }
+
+    if (m_notebookHeaderBar) {
+        // «+ Ячейка» в общем заголовке: те же операции, что были в меню
+        // панели блокнота (код — после активной, текст — после активной,
+        // «выше» — перед активной).
+        NotebookWidget *target = notebook;
+        if (target) {
+            auto *bar = m_notebookHeaderBar;
+            m_headerBarConnections.append(
+                connect(bar, &NotebookHeaderBar::addCellRequested, target,
+                        &NotebookWidget::insertCodeCellHere));
+            m_headerBarConnections.append(
+                connect(bar, &NotebookHeaderBar::addCellAboveRequested, target,
+                        &NotebookWidget::insertCellAbove));
+            m_headerBarConnections.append(
+                connect(bar, &NotebookHeaderBar::addMarkdownCellRequested,
+                        target, &NotebookWidget::insertMarkdownCellHere));
+
+            // «Все (N)» и «Диагностика (N)» — фильтр видимости карточек.
+            // Значения enum'ов совпадают, поэтому приведение через int.
+            m_headerBarConnections.append(
+                connect(bar, &NotebookHeaderBar::filterRequested, target,
+                        [target](NotebookHeaderBar::Filter f) {
+                            target->setNotebookFilter(
+                                NotebookHeaderDataSource::Filter(int(f)));
+                        }));
+
+            // «Код ▾» — режим содержимого ВСЕХ ячеек. Здесь это только
+            // провод: решение принимает блокнот, он же запоминает выбор
+            // для новых карточек.
+            m_headerBarConnections.append(
+                connect(bar, &NotebookHeaderBar::viewModeRequested, target,
+                        [target](NotebookHeaderBar::ViewMode mode) {
+                            target->setAllViewModes(int(mode));
+                        }));
+            // Обратно: блокнот сменил режим (например, из меню) — кнопка
+            // должна показать актуальный. Без этого сигнала подпись врала бы.
+            m_headerBarConnections.append(
+                connect(target, &NotebookWidget::viewModeChanged, bar,
+                        [bar](int mode) { bar->setNotebookViewMode(mode); }));
+            // Начальная отметка — по состоянию открытого блокнота.
+            bar->setNotebookViewMode(target->allViewModes());
+        }
+        m_notebookHeaderBar->attachTo(notebook);
+        m_notebookHeaderBar->setVisible(notebook != nullptr);
+    }
+
+    this->updateNotebookHeaderVisibility();
+}
+
+// Высота заголовка — по содержимому. Максимум, а не фиксированная высота:
+// при скрытии третьей строки контейнер обязан уменьшиться, иначе останется
+// пустая полоса. Минимум тоже не задаём — пусть решает раскладка.
+void Neuro_programm::updateNotebookHeaderHeight()
+{
+    if (!m_notebookHeaderContainer || !m_notebookHeaderContainer->layout())
+        return;
+    const int hint = m_notebookHeaderContainer->layout()->sizeHint().height();
+    if (m_notebookHeaderContainer->maximumHeight() != hint)
+        m_notebookHeaderContainer->setMaximumHeight(hint);
+}
+
+void Neuro_programm::updateNotebookHeaderVisibility()
+{
+    if (!m_notebookHeaderContainer)
+        return;
+    // Заголовок нужен только на странице блокнота; на остальных страницах
+    // (учитель, чат, настройки) эти две строки лишние.
+    NotebookWidget *pageNotebook = this->activeNotebook();
+    if (pageNotebook != m_attachedNotebook)
+        this->attachNotebookHeader();
+    m_notebookHeaderContainer->setVisible(this->activeNotebook() != nullptr);
+    // Строки включились/выключились — высота заголовка следует за ними.
+    this->updateNotebookHeaderHeight();
+}
+
+
+// =========================================================================
+// Блокнот Jupyter: открытие и регистрация LSP-моста.
+//
+// Страница стека — QWidget-обёртка с NotebookWidget внутри. objectName
+// страницы = путь файла, поэтому «уже открыт», fileComboBox, список
+// открытых документов и закрытие вкладки работают без изменений.
+// =========================================================================
+void Neuro_programm::openNotebookInEditor(const QString &absoluteFilePath)
+{
+    const QString fileName = QFileInfo(absoluteFilePath).fileName();
+
+    this->setIDEInStartMode(false);
+
+    if (ui->centralStackedWidget) ui->centralStackedWidget->blockSignals(true);
+    if (ui->fileComboBox) ui->fileComboBox->blockSignals(true);
+    if (ui->openFilesListWidget) ui->openFilesListWidget->blockSignals(true);
+
+    auto *newPage = new QWidget(ui->centralStackedWidget);
+    newPage->setObjectName(absoluteFilePath);
+    auto *pageLayout = new QVBoxLayout(newPage);
+    pageLayout->setContentsMargins(0, 0, 0, 0);
+    pageLayout->setSpacing(0);
+
+    auto *notebook = new NotebookWidget(absoluteFilePath, newPage);
+    notebook->setProperty("filePath", absoluteFilePath);
+    pageLayout->addWidget(notebook);
+
+
+
+
+
+
+
+    if (!notebook->isLoaded()) {
+        // Битый/недоступный файл: оставляем пустой блокнот, ошибку сообщаем
+        // в статусбаре — модальный диалог при открытии мешает сильнее.
+        if (this->statusBar()) {
+            this->statusBar()->showMessage(
+                tr("Не удалось прочитать блокнот %1: %2")
+                    .arg(fileName, notebook->lastError()), 8000);
+        }
+        qWarning() << "[NOTEBOOK] Ошибка загрузки:" << absoluteFilePath
+                   << notebook->lastError();
+    }
+
+    // LSP-мост регистрируем в хост-окне: ветка publishDiagnostics проверяет
+    // его ПЕРВОЙ, поэтому overlay-файлы ячеек не попадут в общий кэш.
+    if (NotebookLspBridge *bridge = notebook->lspBridge())
+        this->m_notebookLspBridge = bridge;
+
+
+    // Изменён/сохранён — обновляем звёздочку в заголовке и списке документов.
+    connect(notebook, &NotebookWidget::modificationChanged, this,
+            [this, absoluteFilePath](bool modified) {
+                if (this->docMgr) {
+                    this->docMgr->handleDocumentModificationChanged(absoluteFilePath,
+                                                                    modified);
+                    this->docMgr->updateUiTitles(absoluteFilePath);
+                }
+                if (this->getActivePaneFilePath() == absoluteFilePath) {
+                    this->setWindowModified(modified);
+                    this->updateTabName();
+                }
+            });
+
+    // Ctrl+S из ячейки — тот же путь, что кнопка «Сохранить».
+    connect(notebook, &NotebookWidget::saveRequested, this, [this, notebook]() {
+        if (notebook->save() && this->statusBar()) {
+            this->statusBar()->showMessage(
+                tr("Блокнот %1 сохранён")
+                    .arg(QFileInfo(notebook->filePath()).fileName()), 3000);
+        }
+    });
+
+    // Интерпретатор ячеек — тот же, которым IDE ставит пакеты и запускает
+    // проект. Должен быть задан ДО первого ▶/Ctrl+Enter.
+    notebook->setPythonInterpreter(this->pythonInterpreterPath());
+
+    // Сводка по пачке («Выполнено ячеек N, ошибок M») в статусбар.
+    {
+        connect(notebook, &NotebookWidget::batchFinished, this,
+                [this, absoluteFilePath](int total, int failed) {
+                    if (this->statusBar()) {
+                        this->statusBar()->showMessage(
+                            failed > 0
+                                ? tr("Блокнот %1: выполнено %2 из %3, ошибок %4")
+                                      .arg(QFileInfo(absoluteFilePath).fileName())
+                                      .arg(total - failed).arg(total).arg(failed)
+                                : tr("Блокнот %1: выполнено ячеек %2")
+                                      .arg(QFileInfo(absoluteFilePath).fileName())
+                                      .arg(total),
+                            6000);
+                    }
+                });
+
+        // Итог записи .ipynb — в системное уведомление. Ctrl+S в IDE можно
+        // нажать из терминала, не смотря на окно: потому и успех, и отказ
+        // видны снаружи. Автосохранение в кэш этот сигнал не шлёт — уведомление
+        // раз в минуту быстро бы отучило от них.
+        connect(notebook, &NotebookWidget::saveFinished, this,
+                [this](bool ok, const QString &path, const QString &error) {
+                    const QString name = QFileInfo(path).fileName();
+                    if (ok) {
+                        sendSystemNotification(tr("Блокнот сохранён"), name);
+                    } else {
+                        sendSystemNotification(tr("Не удалось сохранить блокнот"),
+                                              name + QLatin1Char('\n') + error);
+                    }
+                });
+
+        // Схема Jupyter. Шумим ТОЛЬКО при отказе: иначе уведомление
+        // прилетало бы на каждое открытие любого блокнота.
+        connect(notebook, &NotebookWidget::nbformatChecked, this,
+                [this](bool ok, const QString &path, const QString &summary) {
+                    if (ok)
+                        return;
+                    sendSystemNotification(tr("Блокнот не по схеме nbformat"),
+                                          QFileInfo(path).fileName() + QLatin1Char('\n') + summary);
+                });
+    }
+
+    // Клик по системному уведомлению: поднимаем окно на нужной странице.
+    connect(notebook, &NotebookWidget::revealCellRequested, this,
+            [this, notebook](const QString &cellId) {
+                this->showNormal();
+                this->raise();
+                this->activateWindow();
+                if (auto *stack = ui->centralStackedWidget) {
+                    if (QWidget *page = notebook->parentWidget())
+                        stack->setCurrentWidget(page);
+                }
+                notebook->scrollToCell(cellId);
+            });
+
+    // Навигатор функций показывает символы CodeEditor; у блокнота его нет.
+    this->updateFunctionNavigator(nullptr);
+
+    const int newPageIndex = ui->centralStackedWidget->addWidget(newPage);
+    ui->centralStackedWidget->setCurrentIndex(newPageIndex);
+    // Новая страница блокнота — перевешиваем общий заголовок на неё.
+    this->attachNotebookHeader();
+
+    // Выпадающий список файлов.
+    if (ui->fileComboBox) {
+        if (ui->fileComboBox->count() == 1
+            && ui->fileComboBox->itemData(0).toInt() == -1) {
+            ui->fileComboBox->clear();
+        }
+        const int existingIdx = ui->fileComboBox->findData(absoluteFilePath);
+        if (existingIdx == -1) {
+            ui->fileComboBox->addItem(fileName, absoluteFilePath);
+            ui->fileComboBox->setCurrentIndex(ui->fileComboBox->count() - 1);
+        } else {
+            ui->fileComboBox->setCurrentIndex(existingIdx);
+            ui->fileComboBox->setItemText(existingIdx, fileName);
+        }
+    }
+
+    // Список открытых документов.
+    if (ui->openFilesListWidget) {
+        QListWidgetItem *existingItem = nullptr;
+        for (int i = 0; i < ui->openFilesListWidget->count(); ++i) {
+            QListWidgetItem *it = ui->openFilesListWidget->item(i);
+            if (it && it->data(Qt::UserRole).toString() == absoluteFilePath) {
+                existingItem = it;
+                break;
+            }
+        }
+        if (!existingItem) {
+            auto *item = new QListWidgetItem(fileName, ui->openFilesListWidget);
+            item->setData(Qt::UserRole, absoluteFilePath);
+            ui->openFilesListWidget->setCurrentItem(item);
+        } else {
+            existingItem->setText(fileName);
+            ui->openFilesListWidget->setCurrentItem(existingItem);
+        }
+    }
+
+    if (ui->centralStackedWidget) ui->centralStackedWidget->blockSignals(false);
+    if (ui->fileComboBox) ui->fileComboBox->blockSignals(false);
+    if (ui->openFilesListWidget) ui->openFilesListWidget->blockSignals(false);
+
+    if (ui->btnCloseFile)
+        ui->btnCloseFile->setEnabled(true);
+
+    this->setWindowModified(notebook->isModified());
+    if (this->docMgr) {
+        this->docMgr->handleDocumentModificationChanged(absoluteFilePath,
+                                                       notebook->isModified());
+        this->docMgr->updateUiTitles(absoluteFilePath);
+    } else {
+        updateCustomTitle(fileName);
+    }
+
+    this->updateCloseFileButtonState();
+    this->updateWidget3Padding();
+
+    // Фокус — в первую ячейку: Ctrl+Enter и печать работают сразу.
+    if (CellWidget *first = notebook->cellWidget(0)) {
+        if (CodeEditor *ed = first->editor())
+            ed->setFocus();
+    }
+
+    qInfo() << "[NOTEBOOK] Открыт блокнот:" << absoluteFilePath
+            << "ячеек:" << notebook->cellCount();
+}
+
+// Блокнот текущей страницы стека (nullptr, если открыт обычный файл).
+NotebookWidget *Neuro_programm::activeNotebook() const
+{
+    if (!ui || !ui->centralStackedWidget)
+        return nullptr;
+    QWidget *page = ui->centralStackedWidget->currentWidget();
+    if (!page)
+        return nullptr;
+    // findChild найдёт только NotebookWidget: у .py-страниц его нет.
+    return page->findChild<NotebookWidget *>();
+}
+
 
 void Neuro_programm::setFileModifiedState(CodeEditor* editor, bool modified)
 {
@@ -14326,6 +15096,15 @@ void Neuro_programm::closeEvent(QCloseEvent *event)
 {
     std::cout << "\n[ВХОД] Начало цепочки проверок закрытия PyTorch Studio..." << std::endl;
     std::cout.flush();
+
+    // Геометрия дока «Поиск по проекту»: область (лево/право) и ширина.
+    // Сохраняем ДО закрытия, пока QMainWindow ещё помнит раскладку.
+    if (m_projectSearchDock)
+        m_projectSearchDock->saveState();
+
+    // То же для дока документации (если его хоть раз открывали).
+    if (m_docsDock)
+        m_docsDock->saveState();
 
     // =========================================================================
     // АВТО-ОТЖАТИЕ КНОПОК ИНТЕРФЕЙСА (ФИКС ПАДЕНИЯ И НЕВЕРНОГО ТЕКСТА)
@@ -14897,8 +15676,65 @@ void Neuro_programm::changeEvent(QEvent *event)
     }
 }
 
+void Neuro_programm::saveNotebookAs(NotebookWidget *nb)
+{
+    if (!nb)
+        return;
+
+    // Стартовая папка: рядом с текущим файлом, иначе — каталог проекта.
+    QString startDir;
+    if (!nb->filePath().trimmed().isEmpty()) {
+        startDir = QFileInfo(nb->filePath()).absolutePath();
+    } else if (!currentOpenProjectPath.trimmed().isEmpty()) {
+        startDir = currentOpenProjectPath;
+    }
+
+    QString baseName = nb->filePath().trimmed().isEmpty()
+                           ? QStringLiteral("notebook.ipynb")
+                           : QFileInfo(nb->filePath()).fileName();
+
+    QString path = QFileDialog::getSaveFileName(
+        this, tr("Сохранить блокнот как"),
+        QDir(startDir).filePath(baseName),
+        tr("Блокноты Jupyter (*.ipynb)"));
+    if (path.isEmpty())
+        return;                                   // отменили
+
+    if (!path.endsWith(QStringLiteral(".ipynb"), Qt::CaseInsensitive))
+        path += QStringLiteral(".ipynb");
+
+    // Сохранение поверх себя — обычное сохранение: иначе «Сохранить как»
+    // в тот же файл сбрасывало бы бэкап и срезы без нужды.
+    if (QFileInfo(path) == QFileInfo(nb->filePath())) {
+        saveCurrentActiveFile();
+        return;
+    }
+
+    if (!nb->saveAs(path)) {
+        QMessageBox::warning(this, tr("Сохранение блокнота"),
+                             tr("Не удалось сохранить %1\n\n%2")
+                                 .arg(path, nb->lastError()));
+        return;
+    }
+
+    // Путь сменился: заголовок вкладки, дерево и список документов — на новый файл.
+    nb->setFilePath(path);
+    this->setWindowModified(false);
+    if (this->statusBar()) {
+        this->statusBar()->showMessage(
+            tr("Блокнот сохранен как %1").arg(QFileInfo(path).fileName()), 4000);
+    }
+}
+
 void Neuro_programm::saveProjectAs()
 {
+    // 0. Активен блокнот Jupyter — «Сохранить как» относится к нему, а не к
+    //    проекту. Для остальных файлов ниже идёт прежняя ветка без изменений.
+    if (NotebookWidget *nb = activeNotebook()) {
+        saveNotebookAs(nb);
+        return;
+    }
+
     // 1. Восстанавливаем полный путь к текущему открытому файлу проекта.
     // Если у вас в currentOpenProjectPath хранится только папка, собираем путь к файлу:
     QString sourceFile = this->currentOpenProjectPath + "/z1.pystudio"; // Замените на вашу переменную файла, если она есть
@@ -15972,6 +16808,14 @@ CodeEditor* Neuro_programm::getCurrentEditor() {
     // 1. Берем виджет ТЕКУЩЕЙ активной страницы, которую видит пользователь
     QWidget* currentPage = ui->centralStackedWidget->currentWidget();
     if (!currentPage) return nullptr;
+
+    // 1.1. Страница блокнота: findChild<CodeEditor*>() вернул бы первую
+    // ячейку, и вся «однофайловая» логика (анализ символов, миникарта,
+    // поиск по виртуальному пути) начала бы работать по куску блокнота.
+    // Для блокнота «текущего .py-редактора» не существует — отдаём nullptr,
+    // активную ячейку потребители получают через NotebookWidget::activeEditor().
+    if (currentPage->findChild<NotebookWidget *>())
+        return nullptr;
 
     // 2. Ищем строго ваш кастомный CodeEditor на этой странице
     CodeEditor* editor = currentPage->findChild<CodeEditor*>();
@@ -20255,8 +21099,93 @@ void Neuro_programm::injectFinalMetricsToVariableTree(const QString &name, const
     m_varModel->appendRow(rowItems);
 }
 
+void Neuro_programm::revealInEditor(const QString &filePath, int line0, int startCol, int endCol,
+                                    const QString &cellId)
+{
+    if (filePath.isEmpty() || line0 < 0)
+        return;
+
+    // 1. Открываем файл штатным путём: он сам разрулит .ipynb (NotebookWidget),
+    //    requirements.txt (менеджер пакетов) и уже открытые вкладки.
+    this->openNewFileInEditor(filePath);
+
+    // 2. Блокнот: путь идёт в NotebookWidget, локальная строка — в ячейку.
+    QWidget *page = ui->centralStackedWidget ? ui->centralStackedWidget->currentWidget() : nullptr;
+    if (page) {
+        if (auto *notebook = page->findChild<NotebookWidget*>()) {
+            // Режим сплита: блокнот может жить в правой половине.
+            if (this->rightEditor && isRightPaneActive()) {
+                if (auto *rightNb = ui->widgetRightCharts
+                                        ? ui->widgetRightCharts->findChild<NotebookWidget*>()
+                                        : nullptr) {
+                    rightNb->revealInCell(cellId, line0, startCol, endCol);
+                    return;
+                }
+            }
+            notebook->revealInCell(cellId, line0, startCol, endCol);
+            return;
+        }
+    }
+
+    // 3. Обычный .py/.c/.h: сначала пытаемся в активную половину сплита.
+    CodeEditor *target = this->getActivePaneEditor();
+
+    if (!target) {
+        // Активной половины нет (или открыли новую вкладку) — берём редактор
+        // с этим путём из стека центральной области.
+        const QString canonical = QFileInfo(filePath).canonicalFilePath();
+        if (page) {
+            const QList<CodeEditor*> editors = page->findChildren<CodeEditor*>();
+            for (CodeEditor *ed : editors) {
+                const QString edPath = ed->currentFilePath.isEmpty()
+                                           ? ed->objectName()
+                                           : ed->currentFilePath;
+                if (edPath == filePath || (!canonical.isEmpty() && edPath == canonical)) {
+                    target = ed;
+                    break;
+                }
+            }
+            if (!target)
+                target = page->findChild<CodeEditor*>();
+        }
+    }
+
+    if (!target || !target->document())
+        return;
+
+    const QTextBlock block = target->document()->findBlockByLineNumber(line0);
+    if (!block.isValid())
+        return;
+
+    const int lineStart = block.position();
+    const int lineLen = qMax(0, block.length() - 1);
+    const int from = qBound(0, startCol, lineLen);
+    const int to   = qBound(from, endCol, lineLen);
+
+    QTextCursor cursor(target->document());
+    cursor.setPosition(lineStart + from);
+    if (to > from)
+        cursor.setPosition(lineStart + to, QTextCursor::KeepAnchor);
+
+    target->setTextCursor(cursor);
+    target->centerCursor();
+    target->setFocus();
+    target->update();
+}
+
 void Neuro_programm::jumpToCodeLine(const QString &filePath, int lineNumber)
 {
+    // Теперь это тонкая обёртка над revealInEditor(): старые вызовы (стек
+    // вызовов отладчика, таблица проблем, навигатор тестов) хотят просто
+    // «прыгнуть на строку» без выделения фрагмента.
+    revealInEditor(filePath, lineNumber, 0, 0);
+}
+
+void Neuro_programm::jumpToCodeLineLegacy(const QString &filePath, int lineNumber)
+{
+    // Оставлено как исторический код прыжка (используется, если понадобится
+    // вернуть поведение «только центр, без сплита»). Сейчас не вызывается:
+    // всё идёт через revealInEditor().
     if (filePath.isEmpty() || lineNumber < 0) return;
 
     // 1. Аппаратно открываем файл во встроенном редакторе Студии (Ваш штатный метод)
@@ -21608,9 +22537,12 @@ void Neuro_programm::updateProblemsTable(const QString &filePath, const QJsonArr
         table->insertRow(row);
 
         // --- Колонка 0: Код ---
-        QString prefix = (severity == 1) ? QStringLiteral("⛔ ") : QStringLiteral("▲ ");
+        QString prefix = QStringLiteral("⛔ ");
+        if (severity == 2) prefix = QStringLiteral("▲ ");
+        else if (severity == 3) prefix = QStringLiteral("ⓘ ");
+        else if (severity >= 4) prefix = QStringLiteral("✦ ");
         auto *itemCode = new QTableWidgetItem(prefix + errorCode);
-        itemCode->setForeground(severity == 1 ? QColor("#e03e3e") : QColor("#eb910f"));
+        itemCode->setForeground(LspDiagnostics::waveColor(severity));
         itemCode->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 
         // --- Колонка 1: Строка ---
@@ -23062,7 +23994,7 @@ AiChatController *Neuro_programm::ensureAiChatController()
 // Без этого ширина «скакала»: экран «Choose AI Agent» узкий (карточка 420px),
 // а страница чата раздувала сплиттер — при входе/выходе из чата вся правая
 // половина визуально меняла ширину. Фиксируем её один раз и больше не трогаем.
-static constexpr int kAiChatPaneWidth = 560;
+static constexpr int kAiChatPaneWidth = IdePaneWidth::kPaneWidth;
 
 void Neuro_programm::applyAiChatSplitGeometry()
 {
@@ -24646,6 +25578,12 @@ void Neuro_programm::relocateSearchPanelToActiveEditor(bool focusInput)
         if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
             targetPane = ui->centralStackedWidget->currentWidget();
             targetEditor = targetPane->findChild<CodeEditor*>();
+            // Блокнот: ищем в редакторе АКТИВНОЙ ячейки, а не в первой
+            // попавшейся (findChild<CodeEditor*> вернул бы ячейку №1).
+            if (!targetEditor) {
+                if (auto *nb = this->activeNotebook())
+                    targetEditor = nb->activeEditor();
+            }
         }
     } else {
         // Сплит активен -> компактная панель только внутри активной половины
@@ -24655,6 +25593,10 @@ void Neuro_programm::relocateSearchPanelToActiveEditor(bool focusInput)
         } else if (ui->centralStackedWidget && ui->centralStackedWidget->currentWidget()) {
             targetPane = ui->centralStackedWidget->currentWidget();
             targetEditor = targetPane->findChild<CodeEditor*>();
+            if (!targetEditor) {
+                if (auto *nb = this->activeNotebook())
+                    targetEditor = nb->activeEditor();
+            }
         }
     }
 
@@ -24835,11 +25777,10 @@ void Neuro_programm::applyDiagnosticsToEditor(CodeEditor *editor, const QString 
         if (startPos >= 0 && startPos < maxDocLength) {
             endPos = qBound(startPos + 1, endPos, maxDocLength);
             QTextEdit::ExtraSelection selection;
-            QColor waveColor = (err.severity == 1) ? QColor(224, 62, 62)
-                             : (err.severity == 2) ? QColor(235, 145, 15)
-                                                   : QColor(50, 130, 220);
+            // Четыре уровня — четыре цвета: та же палитра, что у блокнота
+            // и у setAllLspDiagnostics (см. lspdiagnosticselections.h).
             selection.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
-            selection.format.setUnderlineColor(waveColor);
+            selection.format.setUnderlineColor(LspDiagnostics::waveColor(err.severity));
             selection.format.setToolTip(err.message);
             selection.format.setBackground(Qt::transparent);
 
